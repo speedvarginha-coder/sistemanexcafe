@@ -2600,6 +2600,20 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
   const inboxPrintLocks = new Map();
 
+  // Trava por arquivo para clique manual, impressao automatica e lotes: o mesmo arquivo nunca vai
+  // duas vezes ao mesmo tempo para a impressora. Vence em 5 min se alguem esquecer de soltar.
+  function lockInboxPrint(names) {
+
+    const list = [...new Set(names)];
+
+    if (list.some(name => Date.now() - (inboxPrintLocks.get(name) || 0) < 5 * 60000)) return null;
+
+    list.forEach(name => inboxPrintLocks.set(name, Date.now()));
+
+    return () => list.forEach(name => inboxPrintLocks.delete(name));
+
+  }
+
   async function scanInbox(force = false) {
 
     const folder = inboxFolder();
@@ -2675,10 +2689,10 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
     return (base + parsed.ext).toLowerCase();
   }
 
-  function getFileSha256(filePath) {
+  // Le o arquivo do Drive sem travar o servidor (a automatica chama isso a cada arquivo novo).
+  async function getFileSha256(filePath) {
     try {
-      if (!fs.existsSync(filePath)) return null;
-      return crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
+      return crypto.createHash("sha256").update(await fs.promises.readFile(filePath)).digest("hex");
     } catch {
       return null;
     }
@@ -2735,11 +2749,15 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
         }
 
         // Anti-duplicidade 2: mesmo conteudo (hash SHA-256) impresso recentemente
-        const fileHash = getFileSha256(full);
+        const fileHash = await getFileSha256(full);
         if (fileHash && printedHashes.has(fileHash)) {
           autoBoletoIgnoredKeys.add(currentKey);
           continue;
         }
+
+        // Atendente clicou neste arquivo agora: a automatica pula (a proxima volta ve o trabalho registrado).
+        const unlock = lockInboxPrint([file.name]);
+        if (!unlock) continue;
 
         try {
           const printJob = {
@@ -2785,7 +2803,7 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
           autoCount++;
         } catch (cause) {
           console.error("Impressão automática falhou:", cause.message);
-        }
+        } finally { unlock(); }
       }
     } catch (cause) {
       console.error("Leitura para impressão automática falhou:", cause.message);
@@ -2819,11 +2837,11 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
       const dest = process.env.LHM_JUNK_ARCHIVE || path.join(path.dirname(__dirname), "_arquivos-nao-imprimiveis");
 
-      fs.mkdirSync(dest, { recursive: true });
+      await fs.promises.mkdir(dest, { recursive: true });
 
       let movidos = 0;
 
-      for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
+      for (const entry of await fs.promises.readdir(folder, { withFileTypes: true })) {
 
         // Subpasta (a pasta de recebimento tem varias) nao interessa: pula, nao para o laco.
         if (!entry.isFile()) continue;
@@ -2836,13 +2854,13 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
         let stat = null;
 
-        try { stat = fs.statSync(full); } catch { continue; }
+        try { stat = await fs.promises.stat(full); } catch { continue; }
 
         if (stat.size < 20 * 1048576 || Date.now() - stat.mtimeMs < 10 * 60000) continue;
 
         await fs.promises.copyFile(full, path.join(dest, entry.name));
 
-        fs.unlinkSync(full);
+        await fs.promises.unlink(full);
 
         event("sistema", "Arquivo não imprimível arquivado", `${entry.name} (${Math.round(stat.size / 1048576)} MB) foi para ${dest}`, "faxina");
 
@@ -2877,7 +2895,8 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
   }
 
-  function runInboxWatch() {
+  // Leitura assincrona: com o Drive (L:) engasgado, a versao sincrona congelava o painel de todos os caixas.
+  async function runInboxWatch() {
 
     try {
 
@@ -2885,7 +2904,7 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
       const files = new Set();
 
-      for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
+      for (const entry of await fs.promises.readdir(folder, { withFileTypes: true })) {
 
         if (!entry.isFile()) continue;
 
@@ -6248,13 +6267,11 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
       // Mesmo arquivo so imprime uma vez por vez: em 25/11 dois cliques seguidos imprimiram a carta duas vezes.
       // A trava sai quando esta resposta termina (ou em 5 min, se a conexao cair sem aviso).
-      const travado = inboxPrintLocks.get(name);
+      const unlock = lockInboxPrint([name]);
 
-      if (travado && Date.now() - travado < 5 * 60000) throw err(409, "Este arquivo ja esta sendo impresso. Aguarde terminar.");
+      if (!unlock) throw err(409, "Este arquivo ja esta sendo impresso. Aguarde terminar.");
 
-      inboxPrintLocks.set(name, Date.now());
-
-      res.on("close", () => inboxPrintLocks.delete(name));
+      res.on("close", unlock);
 
       // Senha de PDF protegido (fatura de operadora): o atendente pede ao cliente.
       const password = label(input.password, 100);
@@ -6350,7 +6367,7 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
       }
 
-      const fileHash = getFileSha256(file);
+      const fileHash = await getFileSha256(file);
       const printJob = { id: uuid(), at: now(), source: "counter", machineId: "balcao", fileName: name, fileKey, fileBytes: stat.size, ...(fileHash ? { fileHash } : {}), printer, pages: 0, copies, duplex, color, mode, ...(printPages ? { printPages } : {}), amountCents: 0, state: "printing", operator: user.name };
 
       db.printJobs.unshift(printJob);
@@ -6418,6 +6435,13 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
       if (!printer) throw err(409, `Impressora ${color ? "colorida" : "preto e branco"} nao configurada no Atendimento`);
 
+      // Clique duplo em "Imprimir selecionados" (ou arquivo ja saindo por outro botao): recusa o lote inteiro.
+      const unlock = lockInboxPrint(items.map(row => path.basename(String(row.name))));
+
+      if (!unlock) throw err(409, "Algum destes arquivos ja esta sendo impresso. Aguarde terminar.");
+
+      res.on("close", unlock);
+
       const results = [];
 
       let totalPages = 0, totalCents = 0;
@@ -6475,7 +6499,7 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
           const duplex = row.duplex === true;
 
-          const fileHash = getFileSha256(file);
+          const fileHash = await getFileSha256(file);
           const printJob = { id: uuid(), at: now(), source: "counter", machineId: "balcao", fileName: name, fileKey, fileBytes: stat.size, ...(fileHash ? { fileHash } : {}), printer, pages: 0, copies, duplex, color, mode, batch: true, ...(row.printPages ? { printPages: row.printPages } : {}), amountCents: 0, state: "printing", operator: user.name };
 
           db.printJobs.unshift(printJob);
@@ -6549,6 +6573,12 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
       const printer = color ? db.settings.printColorPrinter : db.settings.printBlackPrinter;
 
       if (!printer) throw err(409, `Impressora ${color ? "colorida" : "preto e branco"} nao configurada no Atendimento`);
+
+      const unlock = lockInboxPrint(items.map(row => path.basename(String(row.name))));
+
+      if (!unlock) throw err(409, "Estas fotos ja estao sendo impressas. Aguarde terminar.");
+
+      res.on("close", unlock);
 
       const validFiles = [];
 
@@ -6676,6 +6706,12 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
       const printer = color ? db.settings.printColorPrinter : db.settings.printBlackPrinter;
 
       if (!printer) throw err(409, `Impressora ${color ? "colorida" : "preto e branco"} nao configurada no Atendimento`);
+
+      const unlock = lockInboxPrint([name]);
+
+      if (!unlock) throw err(409, "Este arquivo ja esta sendo impresso. Aguarde terminar.");
+
+      res.on("close", unlock);
 
       const info = await printRunner.info(file, "");
 
