@@ -2620,6 +2620,9 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
     if (inboxScanning) {
 
+      // Painel nao espera leitura em andamento (uma leitura enroscada segurava a lista): usa a ultima.
+      if (!force && inboxCache.data && inboxCache.folder === folder) return inboxCache.data;
+
       await inboxScanning.catch(() => {});
 
       if (inboxCache.data && inboxCache.folder === folder) return inboxCache.data;
