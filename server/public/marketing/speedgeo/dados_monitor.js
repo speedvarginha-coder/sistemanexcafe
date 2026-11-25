@@ -1,4 +1,13 @@
 window.DADOS_MONITOR = {
+  "mensal": [
+    {
+      "mes": "2026-09",
+      "provedor": "gemini",
+      "respostas": 10,
+      "mencoes": 1,
+      "links": 0
+    }
+  ],
   "score_citacao": 10.0,
   "total_verificacoes": 10,
   "total_citou": 1,

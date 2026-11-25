@@ -166,6 +166,8 @@
                     </div>
                 </div>
                 <div id="monitor-resumo" class="grid grid-cols-2 md:grid-cols-4 gap-4 my-6"></div>
+                <section class="my-6" aria-labelledby="ia-mes"><h3 id="ia-mes" class="font-bold">Presença da Speed por mês</h3>
+<p class="text-sm text-gray-600">Cada resposta conta uma vez. Links correspondem aos endereços da Speed escritos no texto da resposta.</p><div id="monitor-mensal" class="overflow-x-auto mt-2"></div></section>
                 <div id="monitor-tabela" class="overflow-x-auto"></div>
             </div>
         </div>
@@ -509,6 +511,11 @@ Faça sua simulação gratuita com a equipe da Speed Financeira:
 
         function renderMonitor() {
             const m = DADOS.monitor;
+            const mensal = Array.isArray(m.mensal) ? m.mensal : [];
+            document.getElementById('monitor-mensal').innerHTML = mensal.length
+                ? '<table class="w-full text-left text-sm"><thead><tr><th>Mês</th><th>Plataforma</th><th>Respostas</th><th>Com menção</th><th>Com link da Speed</th></tr></thead><tbody>' +
+                  mensal.map(r => '<tr>' + [r.mes, r.provedor, r.respostas, r.mencoes, r.links].map(v => '<td class="py-2">' + escapeHtml(String(v)) + '</td>').join('') + '</tr>').join('') + '</tbody></table>'
+                : '<p>Sem medições mensais disponíveis.</p>';
             const resumo = document.getElementById('monitor-resumo');
             const score = m.score_citacao != null ? m.score_citacao : '–';
             const cls = (m.score_citacao != null && m.score_citacao >= 50) ? 'text-green-700' : 'text-yellow-600';

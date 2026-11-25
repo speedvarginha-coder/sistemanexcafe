@@ -25,14 +25,29 @@ function tipoDoCaminho(caminho) {
   return "Página de produto";
 }
 
+// Links curtos fora do site (speedfinanceira.com.br/w/<origem>, wa-clique.php): contados como "/w/<origem>".
+const ORIGENS = { instagram: "Instagram (bio)", ficha: "Ficha do Google", posts: "Posts do Google", produtos: "Produtos da ficha", impresso: "Material impresso",
+  "story-clt": "Story caixinha · CLT", "story-folha": "Story caixinha · FOLHA", "story-inss": "Story caixinha · INSS",
+  "story-fgts": "Story caixinha · FGTS", "story-carro": "Story caixinha · CARRO",
+  "story-simular": "Story caixinha · SIMULAR" };
+const SITE = "Site (botão do WhatsApp)";
+const origemDoCaminho = caminho => {
+  const m = String(caminho || "").match(/^\/w\/([a-z0-9-]+)$/);
+  return m ? (ORIGENS[m[1]] || `Link ${m[1]}`) : SITE;
+};
+
 // dias: { "AAAA-MM-DD": { "/caminho": toques } }. Caminhos de teste ("/__...") ficam de fora.
+// Cliques dos links /w/ entram só na conta por origem (não têm página nem cidade).
 function resumir(dias, { cidades = [], desde = "" } = {}) {
-  const porCidade = new Map(), porPagina = new Map();
-  let total = 0;
+  const porCidade = new Map(), porPagina = new Map(), porOrigem = new Map();
+  let total = 0, totalLinks = 0;
   for (const [dia, paginas] of Object.entries(dias || {})) {
     if (desde && dia < desde) continue;
     for (const [caminho, n] of Object.entries(paginas || {})) {
       if (caminho.startsWith("/__") || !(n > 0)) continue;
+      const origem = origemDoCaminho(caminho);
+      porOrigem.set(origem, (porOrigem.get(origem) || 0) + n);
+      if (origem !== SITE) { totalLinks += n; continue; }
       const cidade = cidadeDoCaminho(caminho, cidades);
       total += n;
       porCidade.set(cidade, (porCidade.get(cidade) || 0) + n);
@@ -41,6 +56,8 @@ function resumir(dias, { cidades = [], desde = "" } = {}) {
   }
   return {
     total,
+    totalLinks,
+    origens: [...porOrigem.entries()].map(([origem, cliques]) => ({ origem, cliques })).sort((a, b) => b.cliques - a.cliques),
     cidades: [...porCidade.entries()].map(([cidade, cliques]) => ({ cidade, cliques })).sort((a, b) => b.cliques - a.cliques),
     paginas: [...porPagina.entries()].map(([caminho, cliques]) => ({ caminho, cliques, cidade: cidadeDoCaminho(caminho, cidades), tipo: tipoDoCaminho(caminho) }))
       .sort((a, b) => b.cliques - a.cliques).slice(0, 15)
@@ -60,4 +77,4 @@ async function lerCliques({ chave, desde, fetchImpl = fetch, now = Date.now() })
   return data.dias;
 }
 
-module.exports = { lerCliques, resumir, cidadeDoCaminho, tipoDoCaminho, GERAIS };
+module.exports = { lerCliques, resumir, cidadeDoCaminho, tipoDoCaminho, origemDoCaminho, GERAIS, SITE };

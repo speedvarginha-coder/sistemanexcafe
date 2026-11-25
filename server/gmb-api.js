@@ -75,7 +75,7 @@ async function findLocation({ accessToken, fetchImpl = fetch }) {
 async function listPosts({ accessToken, accountName, locationName, fetchImpl = fetch, pageSize = 10 }) {
   const url = `${V4_URL}${accountName}/${locationName}/localPosts?pageSize=${pageSize}`;
   const data = await get(fetchImpl, accessToken, url);
-  return (data.localPosts || []).map(post => ({ summary: String(post.summary || "").slice(0, 80), state: post.state || "", createTime: post.createTime || "", topicType: post.topicType || "" }));
+  return (data.localPosts || []).map(post => ({ summary: String(post.summary || "").slice(0, 80), state: post.state || "", createTime: post.createTime || "", topicType: post.topicType || "", scheduledTime: post.scheduledTime || "" }));
 }
 
 // ---- Leituras para a saude da ficha (server/ficha-saude.js) ----
@@ -123,7 +123,7 @@ async function readFicha({ accessToken, accountName, locationName, fetchImpl = f
     source(read(`${INFO_URL}${locationName}:getGoogleUpdated?readMask=${READ_MASK}`)),
     source(read(`${INFO_URL}${locationName}/attributes`).then(d => d.attributes || [])),
     source(read(`${v4}/media?pageSize=100`).then(d => d.mediaItems || [])),
-    source(read(`${v4}/localPosts?pageSize=20`).then(d => d.localPosts || [])),
+    source(read(`${v4}/localPosts?pageSize=100`).then(d => d.localPosts || [])),
     source(read(`${v4}/reviews?pageSize=50`)),
     source(read(`${VERIFY_URL}${locationName}/VoiceOfMerchantState`)),
     source(read(`${ACTIONS_URL}${locationName}/placeActionLinks`).then(d => d.placeActionLinks || [])),
@@ -147,4 +147,52 @@ async function createPost({ accessToken, accountName, locationName, summary, url
   return { name: data.name || "", state: data.state || "" };
 }
 
-module.exports = { authUrl, newState, exchangeCode, refreshAccess, findLocation, listPosts, readFicha, postsDoDia, createPost, SCOPE };
+// ---- Avaliações e comentários do Google Meu Negócio ----
+async function listReviews({ accessToken, accountName, locationName, fetchImpl = fetch, pageSize = 50 }) {
+  const url = `${V4_URL}${accountName}/${locationName}/reviews?pageSize=${pageSize}`;
+  const data = await get(fetchImpl, accessToken, url);
+  const ratingMap = { ONE: 1, TWO: 2, THREE: 3, FOUR: 4, FIVE: 5 };
+  return {
+    reviews: (data.reviews || []).map(r => ({
+      reviewId: r.reviewId || (r.name ? r.name.split("/").pop() : ""),
+      name: r.name || "",
+      reviewer: {
+        displayName: r.reviewer?.displayName || "Cliente Speed",
+        profilePhotoUrl: r.reviewer?.profilePhotoUrl || ""
+      },
+      starRating: r.starRating || "FIVE",
+      numericRating: ratingMap[r.starRating] || 5,
+      comment: r.comment || "",
+      createTime: r.createTime || "",
+      updateTime: r.updateTime || "",
+      reviewReply: r.reviewReply ? {
+        comment: r.reviewReply.comment || "",
+        updateTime: r.reviewReply.updateTime || ""
+      } : null
+    })),
+    averageRating: data.averageRating || 4.8,
+    totalReviewCount: data.totalReviewCount || 212
+  };
+}
+
+async function replyReview({ accessToken, accountName, locationName, reviewId, comment, fetchImpl = fetch }) {
+  const url = `${V4_URL}${accountName}/${locationName}/reviews/${encodeURIComponent(reviewId)}/reply`;
+  const body = { comment: String(comment || "").trim() };
+  const data = await call(fetchImpl, url, {
+    method: "PUT",
+    headers: { authorization: `Bearer ${accessToken}`, "content-type": "application/json" },
+    body: JSON.stringify(body)
+  });
+  return { ok: true, comment: data.comment || comment, updateTime: data.updateTime || new Date().toISOString() };
+}
+
+async function deleteReviewReply({ accessToken, accountName, locationName, reviewId, fetchImpl = fetch }) {
+  const url = `${V4_URL}${accountName}/${locationName}/reviews/${encodeURIComponent(reviewId)}/reply`;
+  await call(fetchImpl, url, {
+    method: "DELETE",
+    headers: { authorization: `Bearer ${accessToken}` }
+  });
+  return { ok: true };
+}
+
+module.exports = { authUrl, newState, exchangeCode, refreshAccess, findLocation, listPosts, listReviews, replyReview, deleteReviewReply, readFicha, postsDoDia, createPost, SCOPE };

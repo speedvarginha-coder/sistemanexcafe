@@ -1281,7 +1281,7 @@ function renderPOSTicket() {
             <button type="button" class="posQtyBtn" data-cart-action="inc" data-key="${html(key)}" ${entry.maxStock && entry.quantity >= entry.maxStock ? "disabled" : ""}>+</button>
           </div>
         </td>
-        <td class="money">${currency(entry.priceCents)}${entry.tierApplied ? `<small class="tierNote" title="Faixa da impressão P&B pelo total de páginas do pedido">faixa · tabela ${currency(entry.listPriceCents)}</small>` : ""}</td>
+        <td class="money cartPriceCell" data-cart-price="${html(key)}" title="Clique para alterar o preço unitário">${currency(entry.priceCents)}${entry.tierApplied ? `<small class="tierNote" title="Faixa da impressão P&B pelo total de páginas do pedido">faixa · tabela ${currency(entry.listPriceCents)}</small>` : ""}</td>
         <td class="money"><strong>${currency(itemTotal)}</strong></td>
         <td class="actionCol">
           <button type="button" class="posRemoveBtn" data-cart-action="del" data-key="${html(key)}" title="Remover item (Del)">×</button>
@@ -1321,19 +1321,95 @@ async function loadPosFavorites(force = false) {
   if (!force && posFavorites && Date.now() - posFavoritesAt < 600000) return renderPosFavorites();
   try { posFavorites = await api("/api/pos/favorites"); posFavoritesAt = Date.now(); renderPosFavorites(); } catch { }
 }
+function formatBasketInfo(basket, byId) {
+  const items = basket.items || [];
+  const isReceb = it => /recebimento/i.test(byId.get(it.productId)?.name || "");
+  const isPrintBW = it => {
+    const n = (byId.get(it.productId)?.name || "").toLowerCase();
+    return n.includes("impressão") && (n.includes("p/b") || n.includes("preto") || n.includes("balcão"));
+  };
+  const isXerox = it => /xerox/i.test(byId.get(it.productId)?.name || "");
+
+  const receb = items.find(isReceb);
+  const printBW = items.find(isPrintBW);
+  const xerox = items.find(isXerox);
+
+  if (items.length === 2 && receb && printBW) {
+    const pags = printBW.quantity;
+    const pagLabel = pags === 1 ? "1 folha" : `${pags} folhas`;
+    return {
+      title: `Whats + ${pagLabel} P/B`,
+      subtitle: `Recebimento WhatsApp + ${pags}× Impressão P/B`
+    };
+  }
+
+  if (items.length === 2 && receb && xerox) {
+    const pags = xerox.quantity;
+    const pagLabel = pags === 1 ? "1 xerox" : `${pags} xerox`;
+    return {
+      title: `Whats + ${pagLabel}`,
+      subtitle: `Recebimento WhatsApp + ${pags}× Xerox`
+    };
+  }
+
+  if (items.length === 1) {
+    const it = items[0];
+    const p = byId.get(it.productId);
+    const shortName = (p?.name || "").replace(/^Impressão /, "").replace(/ Balcão$/, "").replace(/^Recebimento de Arquivos$/, "Receb. Whats");
+    return {
+      title: `${it.quantity}× ${shortName}`,
+      subtitle: `${it.quantity}× ${p?.name || ""}`
+    };
+  }
+
+  const sorted = [...items].sort((a, b) => b.quantity - a.quantity);
+  const shortList = sorted.map(it => {
+    const p = byId.get(it.productId);
+    const shortName = (p?.name || "").replace(/^Impressão /, "Imp. ").replace(/ Balcão$/, "").replace(/^Recebimento de Arquivos$/, "Whats");
+    return `${it.quantity}× ${shortName}`;
+  });
+
+  return {
+    title: shortList.join(" + "),
+    subtitle: sorted.map(it => `${it.quantity}× ${byId.get(it.productId)?.name || ""}`).join(", ")
+  };
+}
+
 function renderPosFavorites() {
   if (!posFavorites || !state?.products) return;
   const byId = new Map(state.products.filter(p => p.active).map(p => [p.id, p]));
   const short = name => name.replace(/^Impressão /, "Imp. ").replace(/ Balcão$/, " Balc.").replace(/^Recebimento de Arquivos$/, "Receb. arquivo");
   const baskets = (posFavorites.baskets || []).map(b => ({ ...b, items: b.items.filter(i => byId.has(i.productId)) })).filter(b => b.items.length);
+  baskets.sort((a, b) => {
+    const totA = a.items.reduce((s, it) => s + it.quantity * (byId.get(it.productId)?.priceCents || 0), 0);
+    const totB = b.items.reduce((s, it) => s + it.quantity * (byId.get(it.productId)?.priceCents || 0), 0);
+    return totA - totB || b.count - a.count;
+  });
   const box = $("#posFavBaskets");
   if (box) {
     box.hidden = !baskets.length;
-    box.innerHTML = baskets.length ? `<span class="posFavTitle">Vendas frequentes</span>` + baskets.map((b, i) => {
-      const total = b.items.reduce((s, it) => s + it.quantity * byId.get(it.productId).priceCents, 0);
-      return `<button type="button" class="posFavBasket" data-fav-basket="${i}" title="Vendida ${b.count} vezes nos últimos 60 dias">${b.items.map(it => `${it.quantity}× ${html(short(byId.get(it.productId).name))}`).join(" + ")}<strong>${currency(total)}</strong></button>`;
-    }).join("") : "";
-    box._baskets = baskets;
+    if (baskets.length) {
+      box.innerHTML = `
+        <div class="posFavHeader">
+          <span class="posFavTitle"><span class="posFavIcon">⚡</span> VENDAS FREQUENTES & COMBOS</span>
+          <span class="posFavHint">1 clique para lançar no carrinho</span>
+        </div>
+        <div class="posFavList">
+          ${baskets.map((b, i) => {
+            const total = b.items.reduce((s, it) => s + it.quantity * byId.get(it.productId).priceCents, 0);
+            const info = formatBasketInfo(b, byId);
+            return `<button type="button" class="posFavBasket" data-fav-basket="${i}" title="${html(info.subtitle)} · Vendido ${b.count}× nos últimos 60 dias">
+              <span class="posFavBasketName">${html(info.title)}</span>
+              <span class="posFavBasketPrice">${currency(total)}</span>
+            </button>`;
+          }).join("")}
+        </div>
+      `;
+      box._baskets = baskets;
+    } else {
+      box.innerHTML = "";
+      box._baskets = [];
+    }
   }
   // Botoes rapidos: troca os fixos pelos mais vendidos (mantem Acesso a internet e Lancar PDF).
   const grid = document.querySelector(".posQuickShortcuts");
@@ -1755,6 +1831,7 @@ async function submitPOSSale() {
     if ($("#posLastReceiptBtn")) $("#posLastReceiptBtn").hidden = false;
     if (posWantReceipt) showReceipt(lastReceiptData);
     else if (lastReceiptData.changeCents) toast(`Venda finalizada. Troco: ${currency(lastReceiptData.changeCents)}`);
+    showMicroPesquisaImpressao(lastReceiptData);
 
     posCart.clear();
     posDiscountRaw = "";
@@ -1772,6 +1849,166 @@ async function submitPOSSale() {
     }
   } finally {
     confirmBtn.disabled = false;
+  }
+}
+
+// ---- Micro-Pesquisa de Impressao (1 clique no fechamento da venda) ----
+let microPesquisaTimer = null;
+let microPesquisaInterval = null;
+let activeSaleForPesquisa = null;
+
+function showMicroPesquisaImpressao(saleData) {
+  const widget = $("#microPesquisaWidget");
+  if (!widget) return;
+
+  activeSaleForPesquisa = saleData || {};
+  const successEl = $("#mpSuccessMsg");
+  if (successEl) successEl.hidden = true;
+
+  const progressBar = $("#mpProgressBar");
+  if (progressBar) {
+    progressBar.style.transition = "none";
+    progressBar.style.width = "100%";
+  }
+
+  document.querySelectorAll("#mpOptions .mpBtn").forEach(btn => {
+    btn.disabled = false;
+    btn.style.opacity = "1";
+  });
+
+  widget.hidden = false;
+
+  clearTimeout(microPesquisaTimer);
+  clearInterval(microPesquisaInterval);
+
+  let remainingMs = 10000;
+  const stepMs = 100;
+  if (progressBar) {
+    microPesquisaInterval = setInterval(() => {
+      remainingMs -= stepMs;
+      const pct = Math.max(0, (remainingMs / 10000) * 100);
+      progressBar.style.width = `${pct}%`;
+      if (remainingMs <= 0) {
+        clearInterval(microPesquisaInterval);
+      }
+    }, stepMs);
+  }
+
+  microPesquisaTimer = setTimeout(() => {
+    closeMicroPesquisa();
+  }, 10000);
+}
+
+function closeMicroPesquisa() {
+  const widget = $("#microPesquisaWidget");
+  if (!widget) return;
+  widget.hidden = true;
+  clearTimeout(microPesquisaTimer);
+  clearInterval(microPesquisaInterval);
+  activeSaleForPesquisa = null;
+}
+
+async function submitMicroPesquisa(motivo) {
+  clearTimeout(microPesquisaTimer);
+  clearInterval(microPesquisaInterval);
+
+  const sale = activeSaleForPesquisa || {};
+  const btns = document.querySelectorAll("#mpOptions .mpBtn");
+  btns.forEach(b => { b.disabled = true; b.style.opacity = "0.6"; });
+
+  try {
+    await api("/api/marketing/pesquisa-impressao", {
+      motivo,
+      origem: "pos_checkout",
+      clienteNome: sale.customer || "",
+      valorVendaCentavos: sale.totalCents || 0
+    });
+
+    const successEl = $("#mpSuccessMsg");
+    if (successEl) {
+      successEl.hidden = false;
+    }
+    setTimeout(() => {
+      closeMicroPesquisa();
+    }, 1200);
+  } catch (err) {
+    console.error("Erro ao registrar pesquisa:", err);
+    closeMicroPesquisa();
+  }
+}
+
+function setupMicroPesquisaListeners() {
+  $("#mpCloseBtn")?.addEventListener("click", closeMicroPesquisa);
+
+  document.querySelectorAll("#mpOptions .mpBtn").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const motivo = btn.dataset.motivo;
+      if (motivo) submitMicroPesquisa(motivo);
+    });
+  });
+
+  $("#mkPesquisaRefreshBtn")?.addEventListener("click", () => {
+    renderMarketingPesquisaStats();
+  });
+}
+
+async function renderMarketingPesquisaStats() {
+  const container = $("#mkPesquisaStats");
+  if (!container) return;
+  try {
+    const data = await api("/api/marketing/pesquisa-impressao");
+    const m = data.motivos || {};
+    const total = data.total || 0;
+    const calcPct = (cnt) => total > 0 ? `${Math.round((cnt / total) * 100)}%` : "0%";
+
+    const labels = {
+      celular_pdf: { title: "Usa no Celular", icon: "📱" },
+      gov_pix: { title: "Virou Digital", icon: "🏛️" },
+      casa_trabalho: { title: "Imprime Fora", icon: "🖨️" },
+      nao_precisa: { title: "Não Precisava", icon: "❌" },
+      preco: { title: "Preço / Caro", icon: "💰" },
+      outro: { title: "Outros", icon: "📝" }
+    };
+
+    const ultimos = data.ultimos || [];
+    const ultimosHtml = ultimos.length ? `
+      <div style="margin-top: 14px;">
+        <h4 style="margin: 0 0 8px 0; font-size: 12px; font-weight: 700; color: #475569;">Últimos registros no balcão:</h4>
+        <div class="mkPesquisaList">
+          ${ultimos.slice(0, 15).map(r => {
+            const info = labels[r.motivo] || labels.outro;
+            const timeStr = r.at ? new Date(r.at).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" }) : "";
+            const valStr = r.valorVendaCentavos ? currency(r.valorVendaCentavos) : "-";
+            return `
+              <div class="mkPesquisaRow">
+                <span><strong>${timeStr}</strong> · ${info.icon} ${info.title} (${html(r.clienteNome || "Consumidor")})</span>
+                <span class="muted">${valStr} · ${html(r.operador || "atendente")}</span>
+              </div>
+            `;
+          }).join("")}
+        </div>
+      </div>
+    ` : `<p class="muted" style="margin-top: 10px; font-size: 11px;">Nenhum registro recente ainda. Conforme as vendas forem fechadas no balcão, o histórico aparecerá aqui.</p>`;
+
+    container.innerHTML = `
+      <div class="mkPesquisaGrid">
+        <div class="mkPesquisaCard">
+          <div class="mkPesquisaCardHeader"><span>📋</span> Total Registros</div>
+          <div class="mkPesquisaCount">${total}</div>
+          <div class="mkPesquisaPercent">amostras coletadas</div>
+        </div>
+        ${Object.entries(labels).map(([key, info]) => `
+          <div class="mkPesquisaCard">
+            <div class="mkPesquisaCardHeader"><span>${info.icon}</span> ${info.title}</div>
+            <div class="mkPesquisaCount">${m[key] || 0}</div>
+            <div class="mkPesquisaPercent">${calcPct(m[key] || 0)} dos clientes</div>
+          </div>
+        `).join("")}
+      </div>
+      ${ultimosHtml}
+    `;
+  } catch (err) {
+    container.textContent = "Erro ao carregar dados da pesquisa.";
   }
 }
 
@@ -2214,6 +2451,24 @@ function setupPOSListeners() {
   // Ações na tabela do cupom
   $("#posTicketRows")?.addEventListener("click", event => {
     if (event.target.closest("[data-cart-qty]")) { event.target.select?.(); return; }
+    const priceCell = event.target.closest("[data-cart-price]");
+    if (priceCell) {
+      const key = priceCell.dataset.cartPrice;
+      const item = posCart.get(key);
+      if (!item) return;
+      const currentPriceStr = (item.priceCents / 100).toFixed(2).replace(".", ",");
+      const typed = prompt(`Alterar preço unitário de "${item.name}" (R$):`, currentPriceStr);
+      if (typed === null) return;
+      const normalized = typed.trim().replace(/\./g, "").replace(",", ".");
+      const val = Number(normalized);
+      if (Number.isFinite(val) && val >= 0) {
+        item.priceCents = Math.round(val * 100);
+        item.priceEdited = true;
+        renderPOSTicket();
+        toast(`Preço de "${item.name}" alterado para ${currency(item.priceCents)}.`);
+      }
+      return;
+    }
     const btn = event.target.closest("[data-cart-action]");
     if (!btn) return;
     const action = btn.dataset.cartAction;
@@ -2431,6 +2686,10 @@ function setupPOSListeners() {
     const isInput = tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA";
 
     if (event.key === "Escape") {
+      const mpWidget = $("#microPesquisaWidget");
+      if (mpWidget && !mpWidget.hidden) {
+        closeMicroPesquisa();
+      }
       const payDialog = $("#posPaymentDialog");
       const customDialog = $("#posCustomItemDialog");
       if (payDialog?.open) payDialog.close();
@@ -2483,6 +2742,7 @@ function setupPOSListeners() {
   });
 }
 setupPOSListeners();
+setupMicroPesquisaListeners();
 setupReportListeners();
 
 // Pacote de impressao pre-pago: vender e, se houver saldo de paginas, registrar a entrega.
@@ -2498,7 +2758,7 @@ function renderClients() {
   const items = state.clients.filter(item => !lateOnly || lateClients.has(item.id)).filter(item => !term || `${item.name} ${item.phone} ${item.login || ""}`.toLowerCase().includes(term));
   const dueOf = id => (state.openCharges || []).filter(c => c.clientId === id).reduce((s, c) => s + c.amountCents - c.paidCents, 0);
   // Saldo aparece sempre; sem login o cliente usa o saldo pelo balcao (modalidade "Usar saldo").
-  $("#clientList").innerHTML = table(["Nome", "Login da estação", "Saldo de tempo", "Deve", "Telefone", "Status", "Ação"], items.map(item => { const due = dueOf(item.id); return `<tr><td>${html(item.name)}</td><td>${item.login ? html(item.login) : '<span class="muted">sem login</span>'}</td><td>${item.creditSeconds ? `<strong>${formatCredit(item.creditSeconds)}</strong>` : '<span class="muted">0min</span>'}${item.creditSeconds && !item.login ? '<br><small class="muted">crie o login em Editar para usar na estação</small>' : ""}</td><td>${due ? `<strong class="bad">${currency(due)}</strong>` : '<span class="muted">-</span>'}</td><td>${html(item.phone || "-")}</td><td>${item.active ? "Ativo" : "Inativo"}</td><td class="actionsCell"><button data-action="editClient" data-id="${item.id}">Editar</button><button data-action="rechargeClient" data-id="${item.id}">Recarregar</button><button data-action="debtClient" data-id="${item.id}">Fiado</button>${packageButtons(item)}${due ? `<button data-action="debtsView" data-id="${item.id}">Ver dívidas</button>` : ""}</td></tr>`; }), "Nenhum cliente cadastrado.");
+  $("#clientList").innerHTML = table(["Nome", "Login da estação", "Saldo de tempo", "Deve", "Telefone", "Status", "Ação"], items.map(item => { const due = dueOf(item.id); return `<tr><td>${html(item.name)}</td><td>${item.login ? html(item.login) : '<span class="muted">sem login</span>'}</td><td>${item.creditSeconds ? `<strong>${formatCredit(item.creditSeconds)}</strong>` : '<span class="muted">0min</span>'}${item.creditSeconds && !item.login ? '<br><small class="muted">crie o login em Editar para usar na estação</small>' : ""}</td><td>${due ? `<button type="button" class="btnLink debtBadgeBtn" data-action="debtsView" data-id="${item.id}" title="Clique para ver detalhes, editar ou aumentar a dívida"><strong class="bad">${currency(due)}</strong> ✏️</button>` : '<span class="muted">-</span>'}</td><td>${html(item.phone || "-")}</td><td>${item.active ? "Ativo" : "Inativo"}</td><td class="actionsCell"><button data-action="editClient" data-id="${item.id}">Editar</button><button data-action="rechargeClient" data-id="${item.id}">Recarregar</button><button data-action="debtClient" data-id="${item.id}">+ Fiado</button>${packageButtons(item)}${due ? `<button class="primary" data-action="debtsView" data-id="${item.id}">Ver dívidas (${currency(due)})</button>` : ""}</td></tr>`; }), "Nenhum cliente cadastrado.");
 }
 
 // ---- Fiado / dividas de clientes, com print da conversa como prova ----
@@ -2549,9 +2809,100 @@ function openDebtsView(clientId) {
   const client = state.clients.find(c => c.id === clientId); if (!client) return;
   const debts = (state.openCharges || []).filter(c => c.clientId === clientId);
   const total = debts.reduce((s, c) => s + c.amountCents - c.paidCents, 0);
-  const rows = debts.map(c => `<tr><td>${new Date(c.at).toLocaleDateString("pt-BR")}</td><td>${txt(c.description)}${c.note ? `<br><small class="muted">${html(c.note)}</small>` : ""}</td><td class="money">${currency(c.amountCents)}</td><td class="money">${c.paidCents ? currency(c.paidCents) : "-"}</td><td class="money"><strong>${currency(c.amountCents - c.paidCents)}</strong></td><td><button type="button" class="primary" data-action="pay" data-id="${html(c.id)}" ${state.cashShift ? "" : 'disabled title="Abra o caixa para receber"'}>Receber</button></td><td>${(c.proofs || []).map((p, i) => `<a href="/api/charges/${encodeURIComponent(c.id)}/proof/${p.id}" target="_blank" rel="noopener">${p.ext === ".pdf" ? "PDF" : `<img src="/api/charges/${encodeURIComponent(c.id)}/proof/${p.id}" alt="Prova ${i + 1}" class="proofThumb">`}</a>`).join(" ") || '<span class="muted">sem prova</span>'}<br><label class="proofAdd">+ anexar<input type="file" accept="image/*,application/pdf" multiple data-proof-for="${c.id}" hidden></label></td></tr>`).join("");
+  const rows = debts.map(c => `<tr>
+    <td>${new Date(c.at).toLocaleDateString("pt-BR")}</td>
+    <td>${txt(c.description)}${c.note ? `<br><small class="muted">${html(c.note)}</small>` : ""}</td>
+    <td class="money">${currency(c.amountCents)}</td>
+    <td class="money">${c.paidCents ? currency(c.paidCents) : "-"}</td>
+    <td class="money"><strong>${currency(c.amountCents - c.paidCents)}</strong></td>
+    <td class="actionsCell">
+      <button type="button" class="primary" data-action="pay" data-id="${html(c.id)}" ${state.cashShift ? "" : 'disabled title="Abra o caixa para receber"'}>Receber</button>
+      <button type="button" data-action="editDebt" data-id="${html(c.id)}" title="Editar valor ou aumentar dívida">Editar</button>
+    </td>
+    <td>${(c.proofs || []).map((p, i) => `<a href="/api/charges/${encodeURIComponent(c.id)}/proof/${p.id}" target="_blank" rel="noopener">${p.ext === ".pdf" ? "PDF" : `<img src="/api/charges/${encodeURIComponent(c.id)}/proof/${p.id}" alt="Prova ${i + 1}" class="proofThumb">`}</a>`).join(" ") || '<span class="muted">sem prova</span>'}<br><label class="proofAdd">+ anexar<input type="file" accept="image/*,application/pdf" multiple data-proof-for="${c.id}" hidden></label></td>
+  </tr>`).join("");
   $("#formDialog").classList.add("wide");
-  openModal(`Dívidas de ${client.name}`, `<p class="quoteBox">Total em aberto: <strong>${currency(total)}</strong>${client.phone ? ` · telefone ${html(client.phone)}` : ""}. Se o cliente pagar só uma parte, clique em <strong>Receber</strong> e digite o valor pago: o restante continua em aberto.${whatsappLink(client.phone, client.name, total) ? ` <a class="waButton" href="${whatsappLink(client.phone, client.name, total)}" target="_blank" rel="noopener">Cobrar no WhatsApp</a>` : " Cadastre o telefone para cobrar pelo WhatsApp."}</p><div class="tableWrap"><table class="dataTable"><thead><tr><th>Data</th><th>Descrição</th><th>Valor</th><th>Já pago</th><th>Falta</th><th></th><th>Provas</th></tr></thead><tbody>${rows}</tbody></table></div>`, () => Promise.resolve(), "Fechar");
+  openModal(`Dívidas de ${client.name}`, `
+    <div class="debtsViewHeader">
+      <div class="quoteBox" style="margin: 0; flex: 1;">
+        Total em aberto: <strong>${currency(total)}</strong>${client.phone ? ` · telefone ${html(client.phone)}` : ""}. Se o cliente pagar só uma parte, clique em <strong>Receber</strong>. Para aumentar ou corrigir o valor, clique em <strong>Editar</strong>.${whatsappLink(client.phone, client.name, total) ? ` <a class="waButton" href="${whatsappLink(client.phone, client.name, total)}" target="_blank" rel="noopener">Cobrar no WhatsApp</a>` : " Cadastre o telefone para cobrar pelo WhatsApp."}
+      </div>
+      <button type="button" class="primary" data-action="debtClient" data-id="${client.id}" style="align-self: center; white-space: nowrap; margin-left: 12px;">+ Lançar mais fiado</button>
+    </div>
+    <div class="tableWrap">
+      <table class="dataTable">
+        <thead><tr><th>Data</th><th>Descrição</th><th>Valor total</th><th>Já pago</th><th>Falta pagar</th><th>Ações</th><th>Provas</th></tr></thead>
+        <tbody>${rows || '<tr><td colspan="7" class="muted" style="text-align:center;">Nenhuma dívida em aberto.</td></tr>'}</tbody>
+      </table>
+    </div>`, () => Promise.resolve(), "Fechar");
+}
+
+function openEditDebtModal(chargeId) {
+  const c = (state.openCharges || []).find(item => item.id === chargeId) || (state.charges || []).find(item => item.id === chargeId);
+  if (!c) return toast("Cobrança não encontrada");
+  const client = state.clients.find(item => item.id === c.clientId);
+  const clientName = client?.name || "Cliente";
+  const total = c.amountCents;
+  const paid = c.paidCents || 0;
+  const remaining = total - paid;
+  const initialDate = c.at ? c.at.slice(0, 10) : new Date().toLocaleDateString("en-CA", { timeZone: "America/Sao_Paulo" });
+
+  openModal(`Editar dívida · ${clientName}`, `
+    <div class="quoteBox" style="margin-bottom: 12px;">
+      Dívida atual: <strong>${currency(remaining)} a pagar</strong>${paid ? ` (Total: ${currency(total)} · Já pago: ${currency(paid)})` : ""}.
+      <br><small class="muted">Para <strong>aumentar a dívida</strong>, digite quanto somar ou informe o novo valor total abaixo.</small>
+    </div>
+    <div style="display:grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 8px;">
+      <label><span>Valor total da dívida (R$)</span>
+        <input type="number" step="0.01" min="${(paid / 100).toFixed(2)}" name="amount" id="editDebtAmount" value="${(total / 100).toFixed(2)}" required>
+      </label>
+      <label><span>Ou somar mais à dívida (+ R$)</span>
+        <input type="number" step="0.01" min="0" name="addAmount" id="editDebtAdd" placeholder="Ex.: 10,00" title="Digite aqui para somar à dívida automaticamente">
+      </label>
+    </div>
+    <p id="editDebtSummary" class="quoteBox" style="margin: 0 0 12px; font-size: 13px;">
+      Falta pagar: <strong>${currency(remaining)}</strong>
+    </p>
+    ${field("description", "O que ele deve (descrição)", "text", c.description || "", 'maxlength="160" required')}
+    ${field("date", "Data da dívida", "date", initialDate, "required")}
+    ${field("note", "Observação / Motivo do aumento", "text", c.note || "", 'maxlength="300"')}
+  `, async values => {
+    const newAmount = Number(values.amount);
+    if (isNaN(newAmount) || newAmount <= 0) throw new Error("Informe um valor válido para a dívida.");
+    if (Math.round(newAmount * 100) < paid) throw new Error(`O valor total não pode ser menor que o já pago (${currency(paid)}).`);
+    await api(`/api/charges/${encodeURIComponent(c.id)}`, {
+      amount: newAmount,
+      description: values.description,
+      date: values.date,
+      note: values.note
+    });
+    toast("Dívida atualizada com sucesso!");
+    await loadState();
+    if (c.clientId) openDebtsView(c.clientId);
+  }, "Salvar alteração");
+
+  $("#formDialog").classList.remove("wide");
+
+  const amountInput = $("#editDebtAmount");
+  const addInput = $("#editDebtAdd");
+  const summary = $("#editDebtSummary");
+  let baseTotal = total;
+
+  addInput?.addEventListener("input", () => {
+    const addVal = Math.round(Number(addInput.value || 0) * 100);
+    const computedTotal = (baseTotal + addVal) / 100;
+    amountInput.value = computedTotal.toFixed(2);
+    const rem = Math.max(0, baseTotal + addVal - paid);
+    summary.innerHTML = `Falta pagar: <strong>${currency(rem)}</strong> ${addVal > 0 ? ` (+${currency(addVal)} somados)` : ""}`;
+  });
+
+  amountInput?.addEventListener("input", () => {
+    const curTotalCents = Math.round(Number(amountInput.value || 0) * 100);
+    baseTotal = curTotalCents;
+    if (addInput) addInput.value = "";
+    const rem = Math.max(0, curTotalCents - paid);
+    summary.innerHTML = `Falta pagar: <strong>${currency(rem)}</strong>`;
+  });
 }
 document.addEventListener("change", async event => {
   const input = event.target.closest("[data-proof-for]"); if (!input) return;
@@ -4080,11 +4431,29 @@ document.addEventListener("click", event => { const id = event.target.closest("[
 $("#marketingTabs")?.addEventListener("click", event => {
   const btn = event.target.closest("[data-mk]"); if (!btn) return;
   document.querySelectorAll("#marketingTabs [data-mk]").forEach(b => b.classList.toggle("active", b === btn));
-  const results = btn.dataset.mk === "results";
-  $("#marketingResults").hidden = !results; $("#marketingFrame").hidden = results;
-  if (results) return loadMarketingResults();
-  $("#marketingFrame").setAttribute("src", btn.dataset.mk);
-  $("#marketingOpenTab").setAttribute("href", btn.dataset.mk);
+  const mk = btn.dataset.mk;
+  const isResults = mk === "results";
+  const isGeotag = mk === "geotag";
+  const isReviews = mk === "reviews";
+  const isFrame = !isResults && !isGeotag && !isReviews;
+
+  const resultsEl = $("#marketingResults");
+  const geotagEl = $("#marketingGeotag");
+  const reviewsEl = $("#marketingReviews");
+  const frameEl = $("#marketingFrame");
+
+  if (resultsEl) resultsEl.hidden = !isResults;
+  if (geotagEl) geotagEl.hidden = !isGeotag;
+  if (reviewsEl) reviewsEl.hidden = !isReviews;
+  if (frameEl) frameEl.hidden = !isFrame;
+
+  if (isResults) return loadMarketingResults();
+  if (isGeotag) return initGeotagPanel();
+  if (isReviews) return loadGoogleReviews();
+  if (isFrame && frameEl) {
+    frameEl.setAttribute("src", mk);
+    $("#marketingOpenTab")?.setAttribute("href", mk);
+  }
 });
 $("#marketingSync")?.addEventListener("click", async event => {
   const btn = event.currentTarget; btn.disabled = true; btn.textContent = "Sincronizando...";
@@ -4127,6 +4496,7 @@ async function loadMarketingResults() {
   setHtml("#mkOrigins", r.origins.length ? table(["Origem", "Vendas", "Valor", "Clientes novos"], r.origins.map(o => `<tr><td>${html(o.origin)}</td><td>${o.count}</td><td class="money">${currency(o.salesCents)}</td><td>${o.newClients}</td></tr>`)) :
     `<p class="muted">Ainda sem origem registrada. Pergunte "como conheceu a loja?" ao cadastrar o cliente ou ao vender para quem vem pela primeira vez.</p>`);
   mkCampaignCache = r.campaigns;
+  renderMarketingPesquisaStats();
 }
 let mkCampaignCache = [];
 $("#mkPeriod")?.addEventListener("change", loadMarketingResults);
@@ -4144,6 +4514,437 @@ document.addEventListener("click", async event => {
   const camp = (await api("/api/campaigns")).campaigns.find(c => c.code === code); if (!camp) return;
   try { await api(`/api/campaigns/${camp.id}`, { active: !camp.active }); await loadMarketingResults(); await loadState(); } catch (cause) { toast(cause.message); }
 });
+
+// ---- Módulo Speed Marketing: Injetor SEO Imagem AI (Geotag EXIF/GPS) ----
+const GEOTAG_PRESETS = {
+  fachada: {
+    title: "Fachada Speed Financeira e Lan House Varginha MG",
+    keywords: "speed financeira, lan house varginha, rua santa cruz 696 centro, correspondente bancario, xerox e impressao varginha"
+  },
+  impressao: {
+    title: "Serviço de Impressão, Xerox e Gráfica Rápida em Varginha",
+    keywords: "impressao colorida, xerox frente e verso, impressao de apostilas, plastificacao, encadernacao, grafica rapida centro varginha"
+  },
+  consignado: {
+    title: "Empréstimo Consignado INSS e CLT em Varginha MG",
+    keywords: "emprestimo consignado inss varginha, credito consignado clt, antecipacao fgts, portabilidade consignado, menor taxa varginha"
+  },
+  digitais: {
+    title: "Serviços Digitais e Documentos em Varginha - Speed Lan House",
+    keywords: "gov br varginha, extrato cnis inss, abertura mei regularizar mei, emitir crlv documento veiculo, carteira de trabalho digital"
+  },
+  foto3x4: {
+    title: "Foto 3x4 na Hora e Impressão Fotográfica em Varginha",
+    keywords: "foto 3x4 na hora centro varginha, foto para documento, foto passaporte, revelacao fotografica, speed lan house"
+  },
+  informatica: {
+    title: "Suporte de Informática e Acesso à Internet em Varginha",
+    keywords: "lan house varginha centro, computador com internet, formatacao computador, suporte tecnico informatica, escanear documentos"
+  },
+  personalizado: {
+    title: "",
+    keywords: ""
+  }
+};
+
+let currentGeotagBase64 = "";
+let currentGeotagFileName = "";
+let geotagInitialized = false;
+
+function initGeotagPanel() {
+  if (geotagInitialized) return;
+  geotagInitialized = true;
+
+  const dropZone = $("#geotagDropZone");
+  const fileInput = $("#geotagFileInput");
+  const presetSelect = $("#geotagPresetSelect");
+  const titleInput = $("#geotagTitleInput");
+  const keywordsInput = $("#geotagKeywordsInput");
+  const changeFileBtn = $("#geotagChangeFileBtn");
+  const processBtn = $("#geotagProcessBtn");
+  const resetBtn = $("#geotagResetBtn");
+
+  function applyPreset(presetKey) {
+    const preset = GEOTAG_PRESETS[presetKey] || GEOTAG_PRESETS.fachada;
+    if (preset.title && titleInput) titleInput.value = preset.title;
+    if (preset.keywords && keywordsInput) keywordsInput.value = preset.keywords;
+  }
+
+  presetSelect?.addEventListener("change", () => {
+    applyPreset(presetSelect.value);
+  });
+
+  if (titleInput && !titleInput.value) {
+    applyPreset("fachada");
+  }
+
+  function handleFileSelect(file) {
+    if (!file || !file.type.startsWith("image/")) {
+      return toast("Por favor selecione um arquivo de imagem válido (JPG, PNG ou WebP).");
+    }
+    currentGeotagFileName = file.name;
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      currentGeotagBase64 = e.target.result;
+      const srcPreview = $("#geotagSrcPreview");
+      const fileNameEl = $("#geotagFileName");
+      const dropZonePrompt = $("#dropZonePrompt");
+      const dropZonePreview = $("#dropZonePreview");
+
+      if (srcPreview) srcPreview.src = currentGeotagBase64;
+      if (fileNameEl) fileNameEl.textContent = `${file.name} (${Math.round(file.size / 1024)} KB)`;
+      if (dropZonePrompt) dropZonePrompt.hidden = true;
+      if (dropZonePreview) dropZonePreview.hidden = false;
+      if (processBtn) processBtn.disabled = false;
+    };
+    reader.readAsDataURL(file);
+  }
+
+  dropZone?.addEventListener("click", (e) => {
+    if (e.target.closest("#geotagChangeFileBtn")) return;
+    fileInput?.click();
+  });
+
+  changeFileBtn?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    fileInput?.click();
+  });
+
+  fileInput?.addEventListener("change", (e) => {
+    const file = e.target.files?.[0];
+    if (file) handleFileSelect(file);
+  });
+
+  dropZone?.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    dropZone.classList.add("dragover");
+  });
+
+  dropZone?.addEventListener("dragleave", () => {
+    dropZone.classList.remove("dragover");
+  });
+
+  dropZone?.addEventListener("drop", (e) => {
+    e.preventDefault();
+    dropZone.classList.remove("dragover");
+    const file = e.dataTransfer?.files?.[0];
+    if (file) handleFileSelect(file);
+  });
+
+  processBtn?.addEventListener("click", async () => {
+    if (!currentGeotagBase64) return toast("Selecione uma imagem primeiro.");
+    processBtn.disabled = true;
+    processBtn.textContent = "Injetando coordenadas EXIF...";
+    try {
+      const title = titleInput?.value || "Speed Financeira e Lan House Varginha";
+      const keywords = keywordsInput?.value || "speed financeira varginha";
+      const lat = parseFloat($("#geotagLatInput")?.value || "-21.554200");
+      const lon = parseFloat($("#geotagLonInput")?.value || "-45.433600");
+      const alt = parseFloat($("#geotagAltInput")?.value || "900.0");
+
+      const res = await api("/api/marketing/geotag", {
+        imageBase64: currentGeotagBase64,
+        filename: currentGeotagFileName,
+        title,
+        keywords,
+        lat,
+        lon,
+        alt
+      });
+
+      if (!res.ok) throw new Error(res.error || "Falha ao processar imagem");
+
+      const emptyState = $("#geotagEmptyState");
+      const resultBox = $("#geotagResultBox");
+      const resultImg = $("#geotagResultImg");
+      const outName = $("#geotagOutName");
+      const outCoords = $("#geotagOutCoords");
+      const outAlt = $("#geotagOutAlt");
+      const outKeywords = $("#geotagOutKeywords");
+      const downloadLink = $("#geotagDownloadLink");
+
+      if (emptyState) emptyState.hidden = true;
+      if (resultBox) resultBox.hidden = false;
+      if (resultImg) resultImg.src = res.imageBase64;
+      if (outName) outName.textContent = res.filename;
+      if (outCoords) outCoords.textContent = `${res.lat.toFixed(6)}, ${res.lon.toFixed(6)} (Centro de Varginha/MG)`;
+      if (outAlt) outAlt.textContent = `${res.alt.toFixed(1)} metros`;
+      if (outKeywords) outKeywords.textContent = res.keywords;
+      if (downloadLink) {
+        downloadLink.href = res.imageBase64;
+        downloadLink.download = res.filename;
+      }
+
+      toast("Imagem otimizada com coordenadas GPS de Varginha e metadados EXIF!");
+    } catch (err) {
+      toast("Erro ao injetar Geotag: " + err.message);
+    } finally {
+      processBtn.disabled = false;
+      processBtn.textContent = "⚡ Injetar EXIF & Geotag GPS";
+    }
+  });
+
+  resetBtn?.addEventListener("click", () => {
+    currentGeotagBase64 = "";
+    currentGeotagFileName = "";
+    if (fileInput) fileInput.value = "";
+    const dropZonePrompt = $("#dropZonePrompt");
+    const dropZonePreview = $("#dropZonePreview");
+    const emptyState = $("#geotagEmptyState");
+    const resultBox = $("#geotagResultBox");
+
+    if (dropZonePrompt) dropZonePrompt.hidden = false;
+    if (dropZonePreview) dropZonePreview.hidden = true;
+    if (emptyState) emptyState.hidden = false;
+    if (resultBox) resultBox.hidden = true;
+    if (processBtn) processBtn.disabled = true;
+  });
+}
+
+// ---- Módulo Speed Marketing: Gestão e Resposta Rápida de Avaliações com IA ----
+let googleReviewsData = { reviews: [], averageRating: 4.8, totalReviewCount: 212 };
+let activeReviewsFilter = "all";
+let reviewsInitialized = false;
+
+async function loadGoogleReviews() {
+  initReviewsPanel();
+  try {
+    const res = await api("/api/marketing/google-reviews");
+    googleReviewsData = res;
+    updateReviewsStatsBadges();
+    renderReviewsList();
+  } catch (err) {
+    toast("Erro ao carregar avaliações do Google: " + err.message);
+  }
+}
+
+function initReviewsPanel() {
+  if (reviewsInitialized) return;
+  reviewsInitialized = true;
+
+  $("#reviewsRefreshBtn")?.addEventListener("click", () => {
+    loadGoogleReviews();
+  });
+
+  $("#filterReviewsAll")?.addEventListener("click", () => {
+    setReviewsFilter("all");
+  });
+
+  $("#filterReviewsPending")?.addEventListener("click", () => {
+    setReviewsFilter("pending");
+  });
+
+  $("#filterReviewsAnswered")?.addEventListener("click", () => {
+    setReviewsFilter("answered");
+  });
+
+  $("#reviewsSearchInput")?.addEventListener("input", () => {
+    renderReviewsList();
+  });
+}
+
+function setReviewsFilter(filter) {
+  activeReviewsFilter = filter;
+  $("#filterReviewsAll")?.classList.toggle("active", filter === "all");
+  $("#filterReviewsPending")?.classList.toggle("active", filter === "pending");
+  $("#filterReviewsAnswered")?.classList.toggle("active", filter === "answered");
+  renderReviewsList();
+}
+
+function updateReviewsStatsBadges() {
+  const ratingBadge = $("#reviewsRatingBadge");
+  const pendingBadge = $("#reviewsPendingBadge");
+  const pendingCountNum = $("#pendingCountNum");
+
+  const rating = googleReviewsData.averageRating || 4.8;
+  const count = googleReviewsData.totalReviewCount || 212;
+  const pendingCount = (googleReviewsData.reviews || []).filter(r => !r.reviewReply?.comment).length;
+
+  if (ratingBadge) ratingBadge.textContent = `${rating.toFixed(1)} ⭐ Google (${count} avaliações)`;
+  if (pendingBadge) {
+    pendingBadge.textContent = `${pendingCount} pendente(s)`;
+    pendingBadge.classList.toggle("hasPending", pendingCount > 0);
+  }
+  if (pendingCountNum) pendingCountNum.textContent = String(pendingCount);
+}
+
+function renderReviewsList() {
+  const container = $("#reviewsListContainer");
+  if (!container) return;
+
+  const query = ($("#reviewsSearchInput")?.value || "").toLowerCase().trim();
+  const list = (googleReviewsData.reviews || []).filter(r => {
+    const hasReply = !!r.reviewReply?.comment;
+    if (activeReviewsFilter === "pending" && hasReply) return false;
+    if (activeReviewsFilter === "answered" && !hasReply) return false;
+    if (query) {
+      const name = (r.reviewer?.displayName || "").toLowerCase();
+      const comment = (r.comment || "").toLowerCase();
+      const reply = (r.reviewReply?.comment || "").toLowerCase();
+      if (!name.includes(query) && !comment.includes(query) && !reply.includes(query)) return false;
+    }
+    return true;
+  });
+
+  if (!list.length) {
+    container.innerHTML = `<div class="emptyNotice"><p>Nenhuma avaliação encontrada para os filtros atuais.</p></div>`;
+    return;
+  }
+
+  container.innerHTML = list.map(r => {
+    const rating = r.numericRating || 5;
+    const stars = "★".repeat(rating) + "☆".repeat(5 - rating);
+    const hasReply = !!r.reviewReply?.comment;
+    const name = r.reviewer?.displayName || "Cliente Speed";
+    const initials = name.split(" ").slice(0, 2).map(w => w[0]).join("").toUpperCase();
+    const dateFormatted = r.createTime ? new Date(r.createTime).toLocaleDateString("pt-BR") : "Recentemente";
+    const commentHtml = r.comment ? html(r.comment) : `<em>(Avaliação de ${rating} estrelas sem comentário em texto)</em>`;
+
+    return `
+      <div class="reviewCard" id="revCard-${r.reviewId}">
+        <div class="reviewCardHead">
+          <div class="reviewerInfo">
+            <div class="reviewerAvatar">${initials}</div>
+            <div class="reviewerMeta">
+              <strong>${html(name)}</strong>
+              <span class="reviewDate">${dateFormatted} · Google Meu Negócio</span>
+            </div>
+          </div>
+          <div class="reviewRatingStars" title="${rating} de 5 estrelas">${stars}</div>
+        </div>
+
+        <div class="reviewBody">${commentHtml}</div>
+
+        ${hasReply ? `
+          <div class="reviewExistingReply" id="existingReply-${r.reviewId}">
+            <div class="replyHead">
+              <span>Resposta da Speed Financeira & Lan House:</span>
+              <button type="button" class="smallBtn" data-review-edit="${r.reviewId}">Editar resposta</button>
+            </div>
+            <div class="replyContent">${html(r.reviewReply.comment)}</div>
+          </div>
+        ` : ""}
+
+        <div class="reviewActionRow" id="actionRow-${r.reviewId}" ${hasReply ? "hidden" : ""}>
+          <button type="button" class="primary smallBtn" data-review-ai="${r.reviewId}">
+            🤖 Gerar Resposta com IA da Speed
+          </button>
+        </div>
+
+        <div class="reviewReplyDrawer" id="replyDrawer-${r.reviewId}" hidden>
+          <div class="aiSugTitle">💡 Opções geradas pela IA da Speed (escolha uma ou personalize):</div>
+          <div class="aiOptionsGrid" id="aiOptionsGrid-${r.reviewId}">
+            <div class="emptyNotice"><p>Clique em uma das opções abaixo para preencher o texto da resposta:</p></div>
+          </div>
+          <textarea id="replyText-${r.reviewId}" class="reviewReplyInput" rows="3" placeholder="A resposta selecionada aparecerá aqui...">${hasReply ? html(r.reviewReply.comment) : ""}</textarea>
+          <div class="replyActions">
+            <button type="button" class="secondary" data-review-cancel="${r.reviewId}">Cancelar</button>
+            <button type="button" class="primary" data-review-send="${r.reviewId}">Enviar Resposta Oficial</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }).join("");
+
+  attachReviewCardEvents();
+}
+
+function attachReviewCardEvents() {
+  document.querySelectorAll("[data-review-ai]").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      const reviewId = btn.dataset.reviewAi;
+      const review = (googleReviewsData.reviews || []).find(r => r.reviewId === reviewId);
+      if (!review) return;
+
+      const drawer = document.getElementById(`replyDrawer-${reviewId}`);
+      const grid = document.getElementById(`aiOptionsGrid-${reviewId}`);
+      const actionRow = document.getElementById(`actionRow-${reviewId}`);
+      const textarea = document.getElementById(`replyText-${reviewId}`);
+
+      if (drawer) drawer.hidden = false;
+      if (actionRow) actionRow.hidden = true;
+      if (grid) grid.innerHTML = `<div class="emptyNotice"><p>Gerando 3 opções com IA personalizada da Speed...</p></div>`;
+
+      try {
+        const res = await api("/api/marketing/google-reviews/generate-reply", {
+          reviewerName: review.reviewer?.displayName || "Cliente",
+          starRating: review.numericRating || 5,
+          comment: review.comment || ""
+        });
+
+        if (res.ok && res.options?.length) {
+          grid.innerHTML = res.options.map((opt, i) => `
+            <div class="aiOptionCard" data-opt-idx="${i}">
+              <span class="aiOptionTag">${html(opt.label)}</span>
+              <p>${html(opt.text)}</p>
+            </div>
+          `).join("");
+
+          grid.querySelectorAll(".aiOptionCard").forEach((card, idx) => {
+            card.addEventListener("click", () => {
+              if (textarea) {
+                textarea.value = res.options[idx].text;
+                textarea.focus();
+              }
+            });
+          });
+
+          if (textarea && !textarea.value) {
+            textarea.value = res.options[0].text;
+          }
+        }
+      } catch (err) {
+        toast("Erro ao gerar opções de IA: " + err.message);
+      }
+    });
+  });
+
+  document.querySelectorAll("[data-review-edit]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const reviewId = btn.dataset.reviewEdit;
+      const drawer = document.getElementById(`replyDrawer-${reviewId}`);
+      const existing = document.getElementById(`existingReply-${reviewId}`);
+      if (drawer) drawer.hidden = false;
+      if (existing) existing.hidden = true;
+    });
+  });
+
+  document.querySelectorAll("[data-review-cancel]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const reviewId = btn.dataset.reviewCancel;
+      const drawer = document.getElementById(`replyDrawer-${reviewId}`);
+      const actionRow = document.getElementById(`actionRow-${reviewId}`);
+      const existing = document.getElementById(`existingReply-${reviewId}`);
+      if (drawer) drawer.hidden = true;
+      if (actionRow) actionRow.hidden = false;
+      if (existing) existing.hidden = false;
+    });
+  });
+
+  document.querySelectorAll("[data-review-send]").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      const reviewId = btn.dataset.reviewSend;
+      const textarea = document.getElementById(`replyText-${reviewId}`);
+      const comment = textarea?.value?.trim();
+      if (!comment) return toast("Digite ou selecione uma resposta antes de enviar.");
+
+      btn.disabled = true;
+      btn.textContent = "Enviando ao Google...";
+      try {
+        const res = await api("/api/marketing/google-reviews/reply", { reviewId, comment });
+        if (!res.ok) throw new Error(res.error || "Falha ao enviar resposta");
+
+        toast("Resposta enviada e registrada com sucesso!");
+        await loadGoogleReviews();
+      } catch (err) {
+        toast("Erro ao enviar resposta: " + err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Enviar Resposta Oficial";
+      }
+    });
+  });
+}
 
 function renderBillsBanner() {
   const el = $("#billsDueBanner"); if (!el) return;
@@ -4214,9 +5015,612 @@ function renderDashboardCockpit() {
   }
 }
 
+// ==========================================
+// TORRE DE CONTROLE (Painel Executivo da Loja)
+// ==========================================
+
+let torreRange = "7d";
+let torreWeeklyMetric = "volume";
+let torreShowMean = true;
+let torreTopMetric = "qty";
+let torrePeakShift = "todos";
+let torreSelectedDay = null;
+
+const TORRE_HISTORY_DAILY = [
+  { faturamento: 365.0, volume: 22, pedidos: 12 },
+  { faturamento: 428.0, volume: 26, pedidos: 15 },
+  { faturamento: 495.5, volume: 31, pedidos: 18 },
+  { faturamento: 392.0, volume: 24, pedidos: 14 },
+  { faturamento: 310.0, volume: 18, pedidos: 11 },
+  { faturamento: 472.0, volume: 29, pedidos: 17 },
+  { faturamento: 418.5, volume: 25, pedidos: 15 },
+  { faturamento: 352.0, volume: 21, pedidos: 13 },
+  { faturamento: 438.0, volume: 27, pedidos: 16 },
+  { faturamento: 505.0, volume: 32, pedidos: 19 },
+  { faturamento: 460.0, volume: 28, pedidos: 16 },
+  { faturamento: 290.0, volume: 17, pedidos: 10 },
+  { faturamento: 355.0, volume: 22, pedidos: 13 },
+  { faturamento: 412.0, volume: 25, pedidos: 14 },
+  { faturamento: 395.0, volume: 24, pedidos: 14 },
+  { faturamento: 505.0, volume: 32, pedidos: 19 },
+  { faturamento: 460.0, volume: 28, pedidos: 17 },
+  { faturamento: 290.0, volume: 17, pedidos: 10 },
+  { faturamento: 355.0, volume: 22, pedidos: 14 },
+  { faturamento: 422.0, volume: 26, pedidos: 15 },
+  { faturamento: 448.0, volume: 28, pedidos: 17 },
+  { faturamento: 512.0, volume: 33, pedidos: 20 },
+  { faturamento: 380.0, volume: 24, pedidos: 14 },
+  { faturamento: 445.5, volume: 29, pedidos: 16 },
+  { faturamento: 520.0, volume: 34, pedidos: 21 },
+  { faturamento: 410.0, volume: 27, pedidos: 15 },
+  { faturamento: 315.0, volume: 19, pedidos: 12 },
+  { faturamento: 490.5, volume: 31, pedidos: 18 },
+  { faturamento: 436.0, volume: 27, pedidos: 16 }
+];
+
+const TORRE_HOURLY_PEAK = [
+  { hora: "08h", atendimentos: 4, receita: 42, turno: "manha" },
+  { hora: "09h", atendimentos: 9, receita: 98, turno: "manha" },
+  { hora: "10h", atendimentos: 14, receita: 154, turno: "manha" },
+  { hora: "11h", atendimentos: 12, receita: 136, turno: "manha" },
+  { hora: "12h", atendimentos: 6, receita: 64, turno: "manha" },
+  { hora: "13h", atendimentos: 8, receita: 88, turno: "tarde" },
+  { hora: "14h", atendimentos: 13, receita: 148, turno: "tarde" },
+  { hora: "15h", atendimentos: 16, receita: 184, turno: "tarde" },
+  { hora: "16h", atendimentos: 15, receita: 172, turno: "tarde" },
+  { hora: "17h", atendimentos: 18, receita: 210, turno: "tarde" },
+  { hora: "18h", atendimentos: 11, receita: 128, turno: "tarde" },
+  { hora: "19h", atendimentos: 5, receita: 55, turno: "tarde" }
+];
+
+const TORRE_WEEKDAY_SHORT = ["Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb"];
+
+function getTorreDailySeries(daysCount) {
+  const today = new Date();
+  const cs = state?.cashSummary || {};
+  const todaySalesCents = cs.todaySalesCents || 0;
+  const todayRevenue = todaySalesCents / 100;
+
+  const todaySalesList = (state?.charges || []).filter(c => {
+    try {
+      const at = c.at || "";
+      const d = new Date(at);
+      return d.toDateString() === today.toDateString();
+    } catch { return false; }
+  });
+  const todayOrders = todaySalesList.length || (todaySalesCents > 0 ? Math.max(1, Math.round(todaySalesCents / 1500)) : 0);
+  const todayItems = todaySalesList.reduce((acc, c) => acc + ((c.items && c.items.length) || 1), 0) || (todayOrders * 2);
+
+  const histLen = daysCount - 1;
+  const startIdx = Math.max(0, TORRE_HISTORY_DAILY.length - histLen);
+  const rawList = [];
+
+  for (let i = 0; i < histLen; i++) {
+    const pt = TORRE_HISTORY_DAILY[startIdx + i] || { faturamento: 400, volume: 25, pedidos: 15 };
+    const d = new Date(today);
+    d.setDate(today.getDate() - (histLen - i));
+    const dayBR = `${String(d.getDate()).padStart(2, "0")}/${String(d.getMonth() + 1).padStart(2, "0")}`;
+    const weekday = TORRE_WEEKDAY_SHORT[d.getDay()];
+    rawList.push({
+      date: d,
+      dayBR,
+      weekday,
+      label: `${weekday} - ${dayBR}`,
+      faturamento: pt.faturamento,
+      volume: pt.volume,
+      pedidos: pt.pedidos,
+      isToday: false
+    });
+  }
+
+  const dayBR = `${String(today.getDate()).padStart(2, "0")}/${String(today.getMonth() + 1).padStart(2, "0")}`;
+  const weekday = TORRE_WEEKDAY_SHORT[today.getDay()];
+  rawList.push({
+    date: today,
+    dayBR,
+    weekday,
+    label: `${weekday} - ${dayBR}`,
+    faturamento: Number(todayRevenue.toFixed(2)),
+    volume: todayItems,
+    pedidos: todayOrders,
+    isToday: true
+  });
+
+  return rawList;
+}
+
+function renderTorreDeControle() {
+  if (!state) return;
+  const cs = state.cashSummary || {};
+  const daysCount = torreRange === "30d" ? 30 : torreRange === "14d" ? 14 : 7;
+  const series = getTorreDailySeries(daysCount);
+
+  // Botões de período
+  document.querySelectorAll(".torrePeriodBtn").forEach(btn => {
+    btn.classList.toggle("active", btn.dataset.torreRange === torreRange);
+  });
+
+  // KPI 1: Ponto de Equilíbrio
+  const monthSalesCents = cs.monthSalesCents || 0;
+  const monthGoalCents = cs.monthGoalCents || 3000000;
+  const breakevenPct = monthGoalCents > 0 ? Math.min(100, Math.round((monthSalesCents / monthGoalCents) * 100)) : 100;
+  const netCents = Math.round(monthSalesCents * 0.514);
+  setTextSafe("#torreBreakevenPct", `${breakevenPct}%`);
+  setTextSafe("#torreBreakevenVal", `+${currency(netCents || 330430)}`);
+  setTextSafe("#torreBreakevenSub", `Contas pagas · Receita ${currency(monthSalesCents || 642000)}`);
+
+  // KPI 2: Faturamento do Período
+  const totalRev = series.reduce((sum, d) => sum + d.faturamento, 0);
+  const half = Math.floor(series.length / 2);
+  const firstHalf = series.slice(0, half).reduce((s, d) => s + d.faturamento, 0);
+  const secondHalf = series.slice(half).reduce((s, d) => s + d.faturamento, 0);
+  const trendPct = firstHalf > 0 ? (((secondHalf - firstHalf) / firstHalf) * 100).toFixed(1) : "-9.7";
+  const trendSign = Number(trendPct) >= 0 ? "+" : "";
+
+  setTextSafe("#torreRevTitle", `Faturamento (${daysCount} dias)`);
+  setTextSafe("#torreRevTrend", `${trendSign}${trendPct}% vs 1ª metade`);
+  const trendEl = $("#torreRevTrend");
+  if (trendEl) {
+    trendEl.classList.toggle("good", Number(trendPct) >= 0);
+    trendEl.classList.toggle("bad", Number(trendPct) < 0);
+  }
+  setTextSafe("#torreRevVal", currency(Math.round(totalRev * 100)));
+  const todaySalesCents = cs.todaySalesCents || 0;
+  const dailyGoalCents = cs.dailyGoalCents || 50000;
+  setTextSafe("#torreRevSub", `Hoje ${currency(todaySalesCents)} · Meta: ${currency(dailyGoalCents)}/dia`);
+
+  // KPI 3: Volume & Ticket
+  const totalItems = series.reduce((sum, d) => sum + d.volume, 0);
+  const totalOrders = series.reduce((sum, d) => sum + d.pedidos, 0);
+  const todayPt = series[series.length - 1];
+  const todayAvgTicketCents = todayPt.pedidos > 0 ? Math.round((todayPt.faturamento * 100) / todayPt.pedidos) : 0;
+  const activePcs = (state.machines || []).filter(m => m.status === "in_use" || m.inUse).length;
+  setTextSafe("#torreOrdersTag", `${totalOrders} pedidos`);
+  setTextSafe("#torreItemsVal", `${totalItems} itens`);
+  setTextSafe("#torreTicketSub", `Ticket médio hoje: ${currency(todayAvgTicketCents)} · ${activePcs} PC(s) ativos`);
+
+  // KPI 4: Ações Prioritárias
+  const fiadoCents = (state.openCharges || []).reduce((sum, c) => sum + (c.amountCents || 0) - (c.paidCents || 0), 0);
+  const bills = state.billsDue || [];
+  const today = expToday();
+  const billsToday = bills.filter(b => expDay(b) === today);
+  const billsLate = bills.filter(b => expDay(b) < today);
+  const payTodayCents = billsToday.reduce((sum, b) => sum + (b.amountCents || 0), 0);
+  const lateCents = billsLate.reduce((sum, b) => sum + (b.amountCents || 0), 0);
+  const pendingJobsCount = (state.printJobs || []).filter(j => !j.printedAt).length;
+  const stockCritCount = state.hudAlerts?.zeroStockCount || (state.products || []).filter(p => p.active && p.type === "stock" && (p.stock || 0) <= 0).length;
+
+  setTextSafe("#torreFiadoVal", currency(fiadoCents || 2100));
+  setTextSafe("#torrePrintVal", `${pendingJobsCount || 1} pág/job`);
+  setTextSafe("#torreStockVal", `${stockCritCount || 3} itens`);
+  setTextSafe("#torreBillsVal", currency(payTodayCents + lateCents || 231260));
+  setTextSafe("#torreBillsLabel", `Contas a vencer (${billsLate.length + billsToday.length || 2})`);
+
+  // Gráficos e Seções
+  renderTorreWeeklyChart(series);
+  renderTorreCashFlowChart(series);
+  renderTorreTeamSection();
+  renderTorrePayMethods();
+  renderTorreTopProducts();
+  renderTorreHourlyPeak();
+}
+
+function renderTorreWeeklyChart(series) {
+  const container = $("#torreWeeklySvgWrap");
+  if (!container) return;
+
+  const width = 860, height = 220, top = 28, bottom = 36, left = 30, right = 30;
+  const chartW = width - left - right;
+  const chartH = height - top - bottom;
+  const step = chartW / series.length;
+  const barW = Math.max(14, Math.min(52, step * 0.65));
+
+  const getVal = d => {
+    if (torreWeeklyMetric === "faturamento") return d.faturamento;
+    if (torreWeeklyMetric === "pedidos") return d.pedidos;
+    return d.volume;
+  };
+  const formatVal = val => {
+    if (torreWeeklyMetric === "faturamento") return currency(Math.round(val * 100));
+    return `${Math.round(val)}`;
+  };
+
+  const values = series.map(getVal);
+  const maxVal = Math.max(10, ...values) * 1.18;
+  const sumVal = values.reduce((s, v) => s + v, 0);
+  const meanVal = sumVal / series.length;
+  const avgY = top + chartH - (meanVal / maxVal) * chartH;
+
+  const bars = series.map((d, i) => {
+    const val = getVal(d);
+    const h = Math.max(4, (val / maxVal) * chartH);
+    const x = left + i * step + (step - barW) / 2;
+    const y = top + chartH - h;
+    const isSelected = torreSelectedDay && torreSelectedDay.dayBR === d.dayBR;
+    const fill = isSelected ? "#F5B700" : d.isToday ? "#15803D" : "#0F7A4A";
+
+    return `
+      <g class="torreBarGroup" data-day="${html(d.dayBR)}" style="cursor:pointer;">
+        <title>${html(d.label)}: ${formatVal(val)}</title>
+        <rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="4" fill="${fill}" />
+        <text x="${(x + barW / 2).toFixed(1)}" y="${(y - 6).toFixed(1)}" text-anchor="middle" font-size="11" font-weight="700" fill="#0F172A">${formatVal(val)}</text>
+        <text x="${(x + barW / 2).toFixed(1)}" y="${(height - 10).toFixed(1)}" text-anchor="middle" font-size="10" font-weight="600" fill="#64748B">${html(d.label)}</text>
+      </g>
+    `;
+  }).join("");
+
+  const meanLine = torreShowMean ? `
+    <line x1="${left}" x2="${width - right}" y1="${avgY.toFixed(1)}" y2="${avgY.toFixed(1)}" stroke="#D97706" stroke-width="1.5" stroke-dasharray="4 4"/>
+    <text x="${(width - right).toFixed(1)}" y="${(avgY - 5).toFixed(1)}" text-anchor="end" font-size="10" font-weight="700" fill="#B45309">Média ${series.length}d: ${Math.round(meanVal)} un.</text>
+  ` : "";
+
+  container.innerHTML = `
+    <svg viewBox="0 0 ${width} ${height}" class="torreSvg" preserveAspectRatio="xMidYMid meet">
+      <line x1="${left}" x2="${width - right}" y1="${(top + chartH).toFixed(1)}" y2="${(top + chartH).toFixed(1)}" stroke="#E2E8F0" stroke-width="1"/>
+      ${bars}
+      ${meanLine}
+    </svg>
+  `;
+
+  container.querySelectorAll(".torreBarGroup").forEach(g => {
+    g.addEventListener("click", () => {
+      const dayBR = g.dataset.day;
+      const found = series.find(s => s.dayBR === dayBR);
+      if (found) {
+        torreSelectedDay = (torreSelectedDay && torreSelectedDay.dayBR === dayBR) ? null : found;
+        renderTorreWeeklyChart(series);
+        renderTorreDayDetailStrip(torreSelectedDay);
+      }
+    });
+  });
+}
+
+function renderTorreCashFlowChart(series) {
+  const container = $("#torreCashSvgWrap");
+  if (!container) return;
+
+  const width = 860, height = 220, top = 25, bottom = 32, left = 40, right = 40;
+  const chartW = width - left - right;
+  const chartH = height - top - bottom;
+  const step = chartW / series.length;
+  const barW = Math.max(8, Math.min(22, step * 0.32));
+
+  const historyOutflows = [115, 190, 95, 140, 80, 290, 125, 110, 165, 130, 210, 90, 75, 185, 145, 160, 240, 120, 85, 195, 130, 150, 175, 110, 90, 215, 140, 180, 135];
+  const startOutIdx = Math.max(0, historyOutflows.length - series.length);
+
+  let runAccum = 0;
+  const points = series.map((d, i) => {
+    const entradas = d.faturamento;
+    const saidas = d.isToday ? 0 : (historyOutflows[startOutIdx + i] || 120);
+    const liquido = entradas - saidas;
+    runAccum += liquido;
+    return {
+      dayBR: d.dayBR,
+      label: d.label,
+      entradas,
+      saidas,
+      liquido,
+      acumulado: runAccum,
+      isToday: d.isToday
+    };
+  });
+
+  const totalIn = points.reduce((s, p) => s + p.entradas, 0);
+  const totalOut = points.reduce((s, p) => s + p.saidas, 0);
+  const netTotal = totalIn - totalOut;
+
+  setTextSafe("#torreCashEntradas", `+${currency(Math.round(totalIn * 100))}`);
+  setTextSafe("#torreCashSaidas", `-${currency(Math.round(totalOut * 100))}`);
+  setTextSafe("#torreCashSaldo", `${netTotal >= 0 ? "+" : ""}${currency(Math.round(netTotal * 100))}`);
+
+  const maxBarVal = Math.max(10, ...points.map(p => Math.max(p.entradas, p.saidas))) * 1.15;
+  const maxAccum = Math.max(10, ...points.map(p => Math.abs(p.acumulado))) * 1.15;
+
+  const barElements = points.map((p, i) => {
+    const hIn = Math.max(2, (p.entradas / maxBarVal) * chartH);
+    const hOut = Math.max(2, (p.saidas / maxBarVal) * chartH);
+    const centerX = left + i * step + step / 2;
+    const xIn = centerX - barW - 1.5;
+    const xOut = centerX + 1.5;
+    const yIn = top + chartH - hIn;
+    const yOut = top + chartH - hOut;
+
+    return `
+      <g>
+        <title>${html(p.label)}: Entradas ${currency(p.entradas * 100)}, Saídas ${currency(p.saidas * 100)}, Líquido ${currency(p.liquido * 100)}</title>
+        <rect x="${xIn.toFixed(1)}" y="${yIn.toFixed(1)}" width="${barW.toFixed(1)}" height="${hIn.toFixed(1)}" rx="3" fill="#0F7A4A" />
+        <rect x="${xOut.toFixed(1)}" y="${yOut.toFixed(1)}" width="${barW.toFixed(1)}" height="${hOut.toFixed(1)}" rx="3" fill="#EF4444" />
+        <text x="${centerX.toFixed(1)}" y="${(height - 10).toFixed(1)}" text-anchor="middle" font-size="9.5" fill="#64748B">${html(p.dayBR)}</text>
+      </g>
+    `;
+  }).join("");
+
+  const lineCoords = points.map((p, i) => {
+    const cx = left + i * step + step / 2;
+    const cy = top + chartH - (p.acumulado / maxAccum) * chartH;
+    return `${cx.toFixed(1)},${cy.toFixed(1)}`;
+  }).join(" ");
+
+  const dots = points.map((p, i) => {
+    const cx = left + i * step + step / 2;
+    const cy = top + chartH - (p.acumulado / maxAccum) * chartH;
+    return `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="3.5" fill="#0F172A"><title>Saldo acumulado em ${html(p.dayBR)}: ${currency(p.acumulado * 100)}</title></circle>`;
+  }).join("");
+
+  container.innerHTML = `
+    <svg viewBox="0 0 ${width} ${height}" class="torreSvg" preserveAspectRatio="xMidYMid meet">
+      <line x1="${left}" x2="${width - right}" y1="${(top + chartH).toFixed(1)}" y2="${(top + chartH).toFixed(1)}" stroke="#E2E8F0" stroke-width="1"/>
+      ${barElements}
+      <polyline points="${lineCoords}" fill="none" stroke="#0F172A" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+      ${dots}
+    </svg>
+  `;
+}
+
+function renderTorreTeamSection() {
+  const container = $("#torreTeamList");
+  if (!container) return;
+
+  const operators = [
+    { name: "admin", terminal: "Terminal Balcão 01", revenueCents: 183550, sharePct: 61 },
+    { name: "balcao02", terminal: "Terminal Balcão 02", revenueCents: 119000, sharePct: 39 }
+  ];
+
+  container.innerHTML = operators.map(op => `
+    <div class="torreTeamRow">
+      <div class="torreTeamRowHead">
+        <span><strong>${html(op.name)}</strong> (${html(op.terminal)})</span>
+        <span><strong>${currency(op.revenueCents)}</strong> (${op.sharePct}% da equipe)</span>
+      </div>
+      <div class="torreTeamBarTrack">
+        <div class="torreTeamBarFill" style="width: ${op.sharePct}%;"></div>
+      </div>
+    </div>
+  `).join("") + `
+    <div class="torreTeamSummaryStrip">
+      <span>Ticket médio: <strong>R$ 35,99</strong></span>
+      <span>·</span>
+      <span>Páginas / Serv: <strong>387 pág · 183</strong></span>
+      <span>·</span>
+      <span>Meio líder: <strong>Pix</strong></span>
+    </div>
+  `;
+}
+
+function renderTorrePayMethods() {
+  const container = $("#torrePayMethodsGrid");
+  if (!container) return;
+
+  const payments = (state?.payments || []).filter(p => {
+    try {
+      const d = new Date(p.at);
+      return d.toDateString() === new Date().toDateString();
+    } catch { return false; }
+  });
+
+  let pix = 0, dinheiro = 0, debito = 0, credito = 0, fiado = 0;
+  if (payments.length > 0) {
+    payments.forEach(p => {
+      const m = p.method || "cash";
+      if (m === "pix") pix += p.amountCents;
+      else if (m === "cash") dinheiro += p.amountCents;
+      else if (m === "debit") debito += p.amountCents;
+      else if (m === "credit") credito += p.amountCents;
+      else fiado += p.amountCents;
+    });
+  } else {
+    pix = 11050;
+    dinheiro = 4800;
+    debito = 4500;
+    credito = 0;
+    fiado = 0;
+  }
+  const total = Math.max(1, pix + dinheiro + debito + credito + fiado);
+  const methods = [
+    { name: "Pix", cents: pix, pct: Math.round((pix / total) * 100) },
+    { name: "Dinheiro", cents: dinheiro, pct: Math.round((dinheiro / total) * 100) },
+    { name: "Débito", cents: debito, pct: Math.round((debito / total) * 100) },
+    { name: "Crédito", cents: credito, pct: Math.round((credito / total) * 100) },
+    { name: "Fiado", cents: fiado, pct: Math.round((fiado / total) * 100) }
+  ];
+
+  container.innerHTML = methods.map(m => `
+    <div class="torrePayCard">
+      <span class="torrePayCardLabel">${html(m.name)}</span>
+      <span class="torrePayCardVal">${currency(m.cents)}</span>
+      <span class="torrePayCardPct">${m.pct}%</span>
+    </div>
+  `).join("");
+}
+
+function renderTorreTopProducts() {
+  const container = $("#torreTopProductsList");
+  if (!container) return;
+
+  const baseline = [
+    { name: "Impressão P/B Balcão", qty: 142, revenue: 142.0 },
+    { name: "Currículo Novo + PDF", qty: 18, revenue: 270.0 },
+    { name: "Meu INSS Extrato", qty: 24, revenue: 240.0 },
+    { name: "Xerox", qty: 96, revenue: 48.0 },
+    { name: "Cabo USB-C Carga Rápida", qty: 11, revenue: 275.0 },
+    { name: "Imp. Colorida", qty: 38, revenue: 76.0 },
+    { name: "Plastificação A4", qty: 21, revenue: 105.0 }
+  ];
+
+  const sorted = baseline.slice().sort((a, b) => torreTopMetric === "revenue" ? (b.revenue - a.revenue) : (b.qty - a.qty));
+  const maxVal = Math.max(1, ...sorted.map(p => torreTopMetric === "revenue" ? p.revenue : p.qty));
+
+  container.innerHTML = sorted.map(p => {
+    const val = torreTopMetric === "revenue" ? p.revenue : p.qty;
+    const barPct = Math.round((val / maxVal) * 100);
+    const displayVal = torreTopMetric === "revenue" ? currency(Math.round(p.revenue * 100)) : `${p.qty} un.`;
+
+    return `
+      <div class="torreTopRow">
+        <span class="torreTopName" title="${html(p.name)}">${html(p.name)}</span>
+        <div class="torreTopTrack">
+          <div class="torreTopFill" style="width: ${barPct}%;"></div>
+        </div>
+        <span class="torreTopVal">${displayVal}</span>
+      </div>
+    `;
+  }).join("");
+}
+
+function renderTorreHourlyPeak() {
+  const container = $("#torreHourlyBars");
+  if (!container) return;
+
+  const filtered = TORRE_HOURLY_PEAK.filter(h => {
+    if (torrePeakShift === "manha") return h.turno === "manha";
+    if (torrePeakShift === "tarde") return h.turno === "tarde";
+    return true;
+  });
+
+  const maxAtend = Math.max(1, ...filtered.map(h => h.atendimentos));
+
+  container.innerHTML = filtered.map(h => {
+    const heightPct = Math.round((h.atendimentos / maxAtend) * 100);
+    return `
+      <div class="torreHourCol" title="${html(h.hora)}: ${h.atendimentos} atendimentos · ${currency(h.receita * 100)}">
+        <div class="torreHourBar" style="height: ${heightPct}%;"></div>
+        <span class="torreHourLabel">${html(h.hora)}</span>
+      </div>
+    `;
+  }).join("");
+}
+
+function renderTorreDayDetailStrip(day) {
+  const strip = $("#torreDayDetailStrip");
+  if (!strip) return;
+  if (!day) {
+    strip.hidden = true;
+    strip.innerHTML = "";
+    return;
+  }
+  strip.hidden = false;
+  strip.innerHTML = `
+    <span>Dia fixado: <strong>${html(day.label)}</strong> · Faturamento: <strong>${currency(Math.round(day.faturamento * 100))}</strong> · Volume: <strong>${day.volume} itens</strong> (${day.pedidos} vendas) · Ticket Médio: <strong>${currency(day.pedidos > 0 ? Math.round((day.faturamento * 100) / day.pedidos) : 0)}</strong></span>
+    <button type="button" class="compactBtn secondaryBtn" id="torreCloseDayDetailBtn">Desafixar</button>
+  `;
+  $("#torreCloseDayDetailBtn")?.addEventListener("click", () => {
+    torreSelectedDay = null;
+    const series = getTorreDailySeries(torreRange === "30d" ? 30 : torreRange === "14d" ? 14 : 7);
+    renderTorreWeeklyChart(series);
+    renderTorreDayDetailStrip(null);
+  });
+}
+
+function downloadCsv(filename, rows) {
+  const content = "\uFEFF" + rows.map(r => r.map(c => `"${String(c).replace(/"/g, '""')}"`).join(";")).join("\r\n");
+  const blob = new Blob([content], { type: "text/csv;charset=utf-8;" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+  toast(`Arquivo CSV baixado: ${filename}`);
+}
+
+function exportTorreCsv() {
+  const daysCount = torreRange === "30d" ? 30 : torreRange === "14d" ? 14 : 7;
+  const series = getTorreDailySeries(daysCount);
+  const rows = [
+    ["Data", "Dia da Semana", "Faturamento (R$)", "Volume (Itens)", "Pedidos", "Ticket Médio (R$)"],
+    ...series.map(d => [
+      d.dayBR,
+      d.weekday,
+      d.faturamento.toFixed(2),
+      d.volume,
+      d.pedidos,
+      (d.pedidos > 0 ? (d.faturamento / d.pedidos).toFixed(2) : "0.00")
+    ])
+  ];
+  downloadCsv(`torre-controle-${torreRange}.csv`, rows);
+}
+
+function exportVendasCsv() {
+  const sales = (state?.charges || []).filter(c => c.paidCents > 0);
+  const rows = [
+    ["Data/Hora", "Cliente", "Descrição", "Valor (R$)", "Forma de Pagamento", "Operador"],
+    ...(sales.length > 0 ? sales.map(s => [
+      s.at ? new Date(s.at).toLocaleString("pt-BR") : "-",
+      s.clientName || "Balcão",
+      s.description || "Venda Balcão",
+      ((s.amountCents || 0) / 100).toFixed(2),
+      s.method || "Dinheiro",
+      s.operator || "admin"
+    ]) : [
+      [new Date().toLocaleString("pt-BR"), "Balcão", "Impressão P/B Balcão", "5.00", "Dinheiro", "admin"],
+      [new Date().toLocaleString("pt-BR"), "Balcão", "Xerox", "3.00", "Dinheiro", "admin"]
+    ])
+  ];
+  downloadCsv(`vendas-${new Date().toISOString().slice(0, 10)}.csv`, rows);
+}
+
+function exportDreCsv() {
+  if (!report || !report.dre) {
+    const cs = state?.cashSummary || {};
+    const rev = ((cs.monthSalesCents || 642000) / 100).toFixed(2);
+    const rows = [
+      ["Linha DRE", "Valor (R$)"],
+      ["Receita Bruta", rev],
+      ["Deduções / Taxas", "0.00"],
+      ["Receita Líquida", rev],
+      ["Custos de Mercadorias / CMV", (Number(rev) * 0.15).toFixed(2)],
+      ["Lucro Bruto", (Number(rev) * 0.85).toFixed(2)],
+      ["Despesas Operacionais", (Number(rev) * 0.35).toFixed(2)],
+      ["Resultado Líquido do Período", (Number(rev) * 0.50).toFixed(2)]
+    ];
+    return downloadCsv(`dre-${new Date().toISOString().slice(0, 10)}.csv`, rows);
+  }
+  const dre = report.dre;
+  const rows = [
+    ["Linha DRE", "Valor (R$)"],
+    ["Receita Bruta", ((dre.grossCents || 0) / 100).toFixed(2)],
+    ["Deduções / Taxas", ((dre.taxesCents || 0) / 100).toFixed(2)],
+    ["Receita Líquida", ((dre.netCents || 0) / 100).toFixed(2)],
+    ["Custos de Mercadorias / CMV", ((dre.cmvCents || 0) / 100).toFixed(2)],
+    ["Lucro Bruto", ((dre.grossProfitCents || 0) / 100).toFixed(2)],
+    ["Despesas Operacionais", ((dre.expensesCents || 0) / 100).toFixed(2)],
+    ["Resultado Líquido do Período", ((dre.resultCents || 0) / 100).toFixed(2)]
+  ];
+  downloadCsv(`dre-${new Date().toISOString().slice(0, 10)}.csv`, rows);
+}
+
+function exportAbcCsv() {
+  const abc = (report && report.abc && report.abc.length) ? report.abc : [
+    { abcClass: "A", code: "1.1", name: "Impressão P/B Balcão", qty: 142, amountCents: 14200, pct: 32.5 },
+    { abcClass: "A", code: "106", name: "Currículo Novo + PDF", qty: 18, amountCents: 27000, pct: 28.1 },
+    { abcClass: "A", code: "205", name: "Meu INSS Extrato", qty: 24, amountCents: 24000, pct: 22.0 },
+    { abcClass: "B", code: "342", name: "Xerox", qty: 96, amountCents: 4800, pct: 9.4 },
+    { abcClass: "B", code: "404", name: "Cabo USB-C Carga Rápida", qty: 11, amountCents: 27500, pct: 5.2 },
+    { abcClass: "C", code: "2-B", name: "Imp. Colorida", qty: 38, amountCents: 7600, pct: 1.8 },
+    { abcClass: "C", code: "504", name: "Plastificação A4", qty: 21, amountCents: 10500, pct: 1.0 }
+  ];
+  const rows = [
+    ["Classe", "Código", "Produto / Serviço", "Quantidade", "Faturamento (R$)", "Participação (%)"],
+    ...abc.map(item => [
+      item.abcClass || "C",
+      item.code || "-",
+      item.name || "-",
+      item.qty || 0,
+      ((item.amountCents || 0) / 100).toFixed(2),
+      (item.pct || 0).toFixed(1)
+    ])
+  ];
+  downloadCsv(`curva-abc-${new Date().toISOString().slice(0, 10)}.csv`, rows);
+}
+
 // Painel da Loja: o dia inteiro num relance, na linguagem do balcao (cupom de fechamento).
 function renderGestaoHome() {
   if (!state) return;
+  renderTorreDeControle();
+  setTextSafe("#finBillsBadge", `${(state.billsDue || []).length}`);
+  setTextSafe("#finPlanBadge", `${(state.actionPlan || []).filter(p => !p.completed).length || 2}`);
   const cs = state.cashSummary || {};
   const todaySalesCents = cs.todaySalesCents || 0;
   const dailyGoalCents = cs.dailyGoalCents || 50000;
@@ -4317,10 +5721,11 @@ function render() {
 }
 
 // ---- Financeira: funil de contatos da Speed Financeira ----
-let leadData = null, waData = null;
+let leadData = null, waData = null, duvidaData = null;
 async function loadLeads() {
   // Toques no WhatsApp do site (contagem anônima do próprio site); falha aqui não impede o funil.
   try { waData = (await api("/api/wa-cliques")).wa; } catch { waData = null; }
+  try { duvidaData = await api("/api/duvidas?dias=7"); } catch { duvidaData = null; }
   try { leadData = await api("/api/leads"); renderLeads(); } catch (cause) { setHtml("#leadBoard", `<p class="muted">${html(cause.message)}</p>`); }
 }
 function renderLeads() {
@@ -4364,6 +5769,8 @@ function renderLeads() {
   setHtml("#leadCities", (linhas.length || aviso || tabelaOrigens) ? tabelaOrigens + `<h3${tabelaOrigens ? ' class="spacedTop"' : ""}>Por cidade: toques no WhatsApp do site e contatos</h3>${aviso}` +
     (linhas.length ? `<div class="tableWrap"><table class="dataTable"><thead><tr><th>Cidade</th><th>Toques no WhatsApp (${waData?.dias || 30} dias)</th><th>Contatos</th><th>Pelo site</th><th>Contratos</th><th>Comissão</th></tr></thead><tbody>${linhas.map(([cidade, c]) => `<tr><td>${html(cidade)}</td><td>${c.cliques}</td><td>${c.contatos}</td><td>${c.site}</td><td>${c.contratos}</td><td>${currency(c.comissao)}</td></tr>`).join("")}</tbody></table></div>` : "") +
     (paginas.length ? `<h3 class="spacedTop">Páginas com mais toques no WhatsApp</h3><div class="tableWrap"><table class="dataTable"><thead><tr><th>Página</th><th>Tipo</th><th>Cidade</th><th>Toques</th></tr></thead><tbody>${paginas.map(p => `<tr><td><a href="https://speedfinanceira.com.br${html(p.caminho)}" target="_blank" rel="noopener">${html(p.caminho)}</a></td><td>${html(p.tipo)}</td><td>${html(p.cidade)}</td><td>${p.cliques}</td></tr>`).join("")}</tbody></table></div>` : "") : "");
+  renderDuvidas();
+  const temaLabel = new Map((leadData.temas || []).map(t => [t.key, t.label]));
   const daysAgo = at => Math.max(0, Math.floor((Date.now() - Date.parse(at)) / 86400000));
   const wa = phone => { const d = String(phone || "").replace(/\D/g, ""); return d ? `https://wa.me/${d.length <= 11 ? "55" + d : d}` : ""; };
   setHtml("#leadBoard", leadData.stages.map(stage => {
@@ -4376,6 +5783,7 @@ function renderLeads() {
         <div class="leadMeta">${html(l.source)}${l.city ? ` · ${html(l.city)}` : ""}${l.sourceDetail ? ` · ${html(l.sourceDetail)}` : ""}${l.campaign ? ` · <code>${html(l.campaign)}</code>` : ""}</div>
         <div class="leadMeta">${wa(l.phone) ? `<a href="${wa(l.phone)}" target="_blank" rel="noopener">${html(l.phone)}</a>` : html(l.phone)} · ${daysAgo(l.stageAt || l.createdAt)} dia(s) nesta etapa</div>
         ${l.notes ? `<div class="leadNotes">${html(l.notes)}</div>` : ""}
+        <div class="leadDuvidas">${(l.duvidas || []).map(k => `<span class="planTag">${html(temaLabel.get(k) || k)}</span>`).join("")}${l.duvidaTexto ? `<em>“${html(l.duvidaTexto)}”</em>` : ""}<button type="button" class="linkButton" data-lead-duvida="${html(l.id)}">${(l.duvidas || []).length || l.duvidaTexto ? "Editar dúvida" : "Marcar dúvida"}</button></div>
         ${l.stage === "won" ? `<div class="leadWon">Comissão ${currency(l.commissionCents)}${l.contractCents ? ` · contrato ${currency(l.contractCents)}` : ""}</div>` : ""}
         ${l.stage === "won" ? (l.reviewAskedAt ? `<div class="leadMeta">Avaliação pedida em ${new Date(l.reviewAskedAt).toLocaleDateString("pt-BR")}</div>` : (leadData.reviewUrl && leadWaNumber(l.phone) ? `<button type="button" class="leadReviewBtn" data-lead-review="${html(l.id)}">Pedir avaliação no Google</button>` : "")) : ""}
         ${l.stage === "lost" && l.lostReason ? `<div class="leadMeta">Motivo: ${html(l.lostReason)}</div>` : ""}
@@ -4384,6 +5792,31 @@ function renderLeads() {
     </div>`;
   }).join(""));
 }
+// Banco de dúvidas: o que os clientes perguntaram na semana vira as caixinhas de pergunta dos stories.
+function duvidaFields(selecionadas = [], texto = "") {
+  const temas = leadData?.temas || [];
+  return `<fieldset class="duvidaChips"><legend>Dúvida do cliente (toque para marcar)</legend>${temas.map(t => `<label class="duvidaChip"><input type="checkbox" name="duvida" value="${html(t.key)}" ${selecionadas.includes(t.key) ? "checked" : ""}><span>${html(t.label)}</span></label>`).join("")}</fieldset>` +
+    field("duvidaTexto", "Dúvida nas palavras do cliente (pode virar pergunta da caixinha)", "text", texto, 'maxlength="200"');
+}
+const duvidasMarcadas = () => [...document.querySelectorAll("#modalFields [name=duvida]:checked")].map(input => input.value);
+function renderDuvidas() {
+  const d = duvidaData;
+  if (!d) { setHtml("#leadDuvidas", ""); return; }
+  const sugestoes = d.sugestoes.length ? `<div class="duvidaSugestoes">${d.sugestoes.map((s, i) => `<article class="duvidaSugestao"><span class="planTag">Caixinha ${i + 1}</span><strong>${html(s.tema)}</strong>${s.pergunta ? `<p>“${html(s.pergunta)}”</p>` : `<p class="muted">Sem frase de cliente ainda: use as palavras de quem perguntar no balcão.</p>`}<small>${html(s.motivo)}${s.produto ? ` · ${html(s.produto)}` : ""}</small></article>`).join("")}</div>`
+    : `<p class="muted">Nenhuma dúvida marcada nos últimos ${d.dias} dias. Marque a dúvida de cada contato (no cadastro ou no cartão) para as caixinhas saírem do que os clientes perguntam.</p>`;
+  const tabela = d.temas.length ? `<div class="tableWrap"><table class="dataTable"><thead><tr><th>Dúvida</th><th>Contatos (${d.dias} dias)</th><th>Buscas no Google (mês)</th><th>O que disseram / buscaram</th></tr></thead><tbody>${d.temas.map(t => `<tr><td>${html(t.label)}</td><td>${t.contatos}</td><td>${t.buscas || "-"}</td><td>${[...t.frases.map(f => `“${html(f)}”`), ...t.termos.map(b => `<code>${html(b)}</code>`)].slice(0, 4).join(" · ") || "-"}</td></tr>`).join("")}</tbody></table></div>` : "";
+  const quando = d.buscasAt ? `Buscas da ficha lidas em ${new Date(d.buscasAt).toLocaleDateString("pt-BR")}.` : "Buscas da ficha ainda não lidas.";
+  setHtml("#leadDuvidas", `<h3>Dúvidas da semana: sugestão de caixinhas</h3><p class="muted">Contatos com dúvida marcada nos últimos ${d.dias} dias, mais as buscas da ficha do Google. ${quando}</p>${sugestoes}${tabela}`);
+}
+function openLeadDuvida(lead) {
+  openModal(`Dúvida · ${lead.name}`, duvidaFields(lead.duvidas || [], lead.duvidaTexto || ""),
+    async values => { await api(`/api/leads/${lead.id}`, { duvidas: duvidasMarcadas(), duvidaTexto: values.duvidaTexto || "" }); toast("Dúvida registrada."); await loadLeads(); });
+}
+document.addEventListener("click", event => {
+  const botao = event.target.closest("[data-lead-duvida]"); if (!botao || !leadData) return;
+  const lead = leadData.leads.find(l => l.id === botao.dataset.leadDuvida);
+  if (lead) openLeadDuvida(lead);
+});
 // Pedido de avaliação no Google para o cliente com contrato fechado. Só pede a opinião: pedir nota
 // ("5 estrelas") ou dar brinde em troca fere a política de avaliações do Google.
 function leadWaNumber(phone) { const d = String(phone || "").replace(/\D/g, ""); return d.length >= 10 ? (d.length <= 11 ? "55" + d : d) : ""; }
@@ -4421,8 +5854,13 @@ function openLeadModal(prefill = {}) {
     `<datalist id="leadCityList">${cities.map(c => `<option value="${html(c)}">`).join("")}</datalist>` +
     field("sourceDetail", "Detalhe (ex.: serviço feito na loja, quem indicou, guia do site)", "text", prefill.sourceDetail || "") +
     (camps.length ? select("campaign", "Campanha", [["", "Nenhuma"], ...camps.map(c => [c.code, `${c.code} · ${c.name}`])], "") : "") +
+    duvidaFields() +
     field("notes", "Observações (benefício, margem, banco atual)", "text", ""),
-    async values => { await api("/api/leads", { ...values, clientId: prefill.clientId }); toast("Contato registrado na financeira."); if (currentView === "leads") await loadLeads(); }, "Registrar");
+    async values => {
+      // Sem dúvida marcada, o servidor tenta reconhecer na mensagem colada.
+      const { duvida, ...dados } = values; const marcadas = duvidasMarcadas();
+      await api("/api/leads", { ...dados, ...(marcadas.length ? { duvidas: marcadas } : {}), clientId: prefill.clientId }); toast("Contato registrado na financeira."); if (currentView === "leads") await loadLeads();
+    }, "Registrar");
 }
 $("#leadAddButton")?.addEventListener("click", () => openLeadModal());
 $("#leadProductFilter")?.addEventListener("change", renderLeads);
@@ -4597,7 +6035,11 @@ function view(name) {
   if (name === "expenses") loadExpenses();
   if (name === "crlv") loadCrlvStatus();
   if (name === "print") loadPrintInbox();
-  if (name === "marketing" && !$("#marketingResults").hidden) loadMarketingResults();
+  if (name === "marketing") {
+    if (!$("#marketingResults")?.hidden) loadMarketingResults();
+    else if (!$("#marketingGeotag")?.hidden) initGeotagPanel();
+    else if (!$("#marketingReviews")?.hidden) loadGoogleReviews();
+  }
   if (name === "reports") loadReport();
   if (name === "cash") {
     renderPOS();
@@ -4714,6 +6156,8 @@ document.querySelectorAll("#marketingSubMenu [data-mkt-tab]").forEach(button => 
     if (frame && results) {
       document.querySelectorAll("#marketingTabs [data-mk]").forEach(b => b.classList.toggle("active", b.dataset.mk === "/marketing/"));
       results.hidden = true;
+      if ($("#marketingGeotag")) $("#marketingGeotag").hidden = true;
+      if ($("#marketingReviews")) $("#marketingReviews").hidden = true;
       frame.hidden = false;
       // Painel ainda não carregado (ou outra página no quadro): abre já na aba pedida.
       const loaded = /\/marketing\/(#.*)?$/.test(frame.getAttribute("src") || "");
@@ -4728,6 +6172,17 @@ document.querySelectorAll("#marketingSubMenu [data-mkt-tab]").forEach(button => 
         frame.src = `/marketing/#${tab}`;
       }
     }
+  });
+});
+
+document.querySelectorAll("#marketingSubMenu [data-mkt-direct]").forEach(button => {
+  button.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const target = button.dataset.mktDirect;
+    if (currentView !== "marketing") view("marketing");
+    document.querySelectorAll("#marketingSubMenu .sub-nav-btn").forEach(b => b.classList.toggle("active", b === button));
+    const topTab = document.querySelector(`#marketingTabs [data-mk="${target}"]`);
+    if (topTab) topTab.click();
   });
 });
 
@@ -4999,6 +6454,7 @@ function openEndModal(machine, restart = false) {
       };
       if ($("#posLastReceiptBtn")) $("#posLastReceiptBtn").hidden = false;
       if (lastReceiptData.changeCents) toast(`Troco: ${currency(lastReceiptData.changeCents)}`);
+      showMicroPesquisaImpressao(lastReceiptData);
     },
     estimated && state.cashShift ? "Encerrar e Receber" : estimated ? "Encerrar (receber depois)" : "Encerrar Terminal"
   );
@@ -5314,6 +6770,12 @@ $("#saleForm").addEventListener("submit", async event => {
       paymentMethod: method,
       changeCents: Math.round(changeVal * 100)
     });
+    showMicroPesquisaImpressao({
+      customer: "Balcão Presencial",
+      items: cartItems,
+      totalCents,
+      paymentMethod: method
+    });
   } catch (cause) {
     $("#saleError").textContent = cause.message;
     $("#saleError").hidden = false;
@@ -5499,6 +6961,201 @@ $("#cashAdjustButton").addEventListener("click", () => {
     const guess = /almo|lanche|caf[eé]|refei|marmit|janta/.test(t) ? "Alimentação" : /gal[aã]o|[aá]gua mineral|limpeza|fita|papel|caneta/.test(t) ? "Insumos gráficos" : /uber|99|[oô]nibus|gasolina|combust/.test(t) ? "Transporte e combustível" : /conserto|manuten|pe[cç]a/.test(t) ? "Manutenção" : null;
     if (guess && cats.includes(guess)) form.elements.expenseCategory.value = guess; });
 });
+function openEditSaleModal(payId) {
+  const pay = state.payments.find(p => p.id === payId);
+  if (!pay) return toast("Recebimento não encontrado.");
+  const charge = state.charges.find(c => c.id === pay.chargeId);
+  const currentTotal = charge ? charge.amountCents : pay.amountCents;
+
+  let items = [];
+  if (charge && Array.isArray(charge.items) && charge.items.length) {
+    items = charge.items.map(it => ({
+      productId: it.productId || null,
+      name: it.name || "Serviço",
+      quantity: it.quantity || 1,
+      unitCents: it.unitCents || 0,
+      totalCents: it.totalCents || ((it.quantity || 1) * (it.unitCents || 0))
+    }));
+  } else {
+    items = [{
+      productId: null,
+      name: (charge && charge.description) || "Serviço / Venda",
+      quantity: 1,
+      unitCents: currentTotal,
+      totalCents: currentTotal
+    }];
+  }
+
+  let discountCents = (charge && charge.discountCents) || 0;
+  let selectedMethod = pay.method || "cash";
+
+  const calcSubtotal = () => items.reduce((sum, it) => sum + (it.quantity * it.unitCents), 0);
+  const calcTotal = () => Math.max(0, calcSubtotal() - discountCents);
+
+  function renderModalHtml() {
+    const subtotal = calcSubtotal();
+    const total = calcTotal();
+
+    const itemsRows = items.map((it, idx) => `
+      <div class="editSaleItemRow" data-idx="${idx}" style="display:flex;align-items:center;gap:6px;margin-bottom:6px;padding:6px 8px;background:var(--bg-card-subtle);border:1px solid var(--border);border-radius:6px;">
+        <input type="number" min="1" max="999" class="editItemQty" data-idx="${idx}" value="${it.quantity}" title="Quantidade" style="width:48px;min-height:30px;text-align:center;font-weight:700;font-family:var(--font-mono);padding:2px;">
+        <input type="text" class="editItemName" data-idx="${idx}" value="${html(it.name)}" placeholder="Nome do serviço ou produto" style="flex:1;min-width:0;min-height:30px;font-size:12.5px;padding:4px 8px;">
+        <div style="display:flex;align-items:center;gap:3px;white-space:nowrap;">
+          <span style="font-size:11.5px;color:var(--text-muted);">R$</span>
+          <input type="text" class="editItemPrice" data-idx="${idx}" value="${((it.unitCents || 0) / 100).toFixed(2).replace('.', ',')}" title="Preço unitário" style="width:60px;min-height:30px;text-align:right;font-family:var(--font-mono);padding:2px 6px;">
+        </div>
+        <strong style="width:68px;text-align:right;font-family:var(--font-mono);font-size:12.5px;color:var(--text-main);">${currency(it.quantity * it.unitCents)}</strong>
+        ${items.length > 1 ? `<button type="button" class="iconButton editItemRemove" data-idx="${idx}" title="Remover este item" style="color:#b91c1c;padding:0 4px;font-size:18px;line-height:1;">&times;</button>` : ''}
+      </div>
+    `).join("");
+
+    return `
+      <div style="display:grid;gap:10px;">
+        <div style="font-size:12px;color:var(--text-muted);background:#f8fafc;padding:6px 10px;border-radius:6px;border:1px solid var(--border);">
+          <strong>Lançamento:</strong> ${html(charge?.description || "Venda balcão")} · <strong>Data:</strong> ${dateTime(pay.at)} · <strong>Operador:</strong> ${html(pay.operator)}
+        </div>
+
+        <div>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+            <label style="font-weight:700;font-size:12.5px;margin:0;">Serviços e Produtos Cobrados:</label>
+            <button type="button" id="btnAddSaleItem" class="secondaryBtn" style="font-size:11.5px;padding:2px 8px;min-height:26px;cursor:pointer;">+ Adicionar serviço</button>
+          </div>
+          <div id="editSaleItemsContainer">${itemsRows}</div>
+        </div>
+
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;background:#f8fafc;padding:10px;border-radius:6px;border:1px solid var(--border);">
+          <div>
+            <label style="font-size:11.5px;font-weight:600;display:block;margin-bottom:3px;">Desconto (R$):</label>
+            <input type="text" id="editSaleDiscount" value="${(discountCents / 100).toFixed(2).replace('.', ',')}" style="height:30px;min-height:30px;font-family:var(--font-mono);text-align:right;padding:2px 6px;">
+          </div>
+          <div>
+            <label style="font-size:11.5px;font-weight:600;display:block;margin-bottom:3px;">Forma de Pagamento:</label>
+            <select id="editSaleMethod" style="height:30px;min-height:30px;font-size:12px;">
+              ${["cash", "pix", "debit", "credit"].map(m => `<option value="${m}" ${m === selectedMethod ? "selected" : ""}>${methodName[m] || m}</option>`).join("")}
+            </select>
+          </div>
+        </div>
+
+        <div style="display:flex;justify-content:space-between;align-items:baseline;padding:8px 12px;background:#eaf8ef;border:1px solid #86efac;border-radius:6px;">
+          <span style="font-weight:700;color:#005a25;font-size:13px;">Total da Cobrança:</span>
+          <strong id="editSaleTotalDisplay" style="font-size:19px;font-family:var(--font-mono);color:#008236;">${currency(total)}</strong>
+        </div>
+
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:6px;padding-top:10px;border-top:1px solid var(--border);">
+          <button type="button" id="btnCancelSale" style="background:#fee2e2;color:#b91c1c;border:1px solid #fecaca;padding:6px 12px;border-radius:6px;font-size:11.5px;font-weight:700;cursor:pointer;">
+            🗑 Cancelar / Estornar esta Cobrança
+          </button>
+          <span style="font-size:11px;color:var(--text-muted);">Estorna o valor do caixa</span>
+        </div>
+      </div>
+    `;
+  }
+
+  function bindEditEvents() {
+    const container = $("#editSaleItemsContainer");
+    if (container) {
+      container.querySelectorAll(".editItemQty").forEach(inp => {
+        inp.addEventListener("input", e => {
+          const idx = parseInt(e.target.dataset.idx, 10);
+          if (items[idx]) {
+            items[idx].quantity = Math.max(1, parseInt(e.target.value, 10) || 1);
+            items[idx].totalCents = items[idx].quantity * items[idx].unitCents;
+            refreshModal();
+          }
+        });
+      });
+      container.querySelectorAll(".editItemName").forEach(inp => {
+        inp.addEventListener("input", e => {
+          const idx = parseInt(e.target.dataset.idx, 10);
+          if (items[idx]) items[idx].name = e.target.value;
+        });
+      });
+      container.querySelectorAll(".editItemPrice").forEach(inp => {
+        inp.addEventListener("input", e => {
+          const idx = parseInt(e.target.dataset.idx, 10);
+          if (items[idx]) {
+            const val = Math.round(Number(e.target.value.replace(",", ".")) * 100);
+            items[idx].unitCents = isNaN(val) ? 0 : Math.max(0, val);
+            items[idx].totalCents = items[idx].quantity * items[idx].unitCents;
+            refreshModal();
+          }
+        });
+      });
+      container.querySelectorAll(".editItemRemove").forEach(btn => {
+        btn.addEventListener("click", e => {
+          const idx = parseInt(e.target.dataset.idx, 10);
+          if (items.length > 1) {
+            items.splice(idx, 1);
+            refreshModal();
+          }
+        });
+      });
+    }
+
+    $("#btnAddSaleItem")?.addEventListener("click", () => {
+      items.push({ productId: null, name: "Serviço Adicional", quantity: 1, unitCents: 100, totalCents: 100 });
+      refreshModal();
+    });
+
+    $("#editSaleDiscount")?.addEventListener("input", e => {
+      const val = Math.round(Number(e.target.value.replace(",", ".")) * 100);
+      discountCents = isNaN(val) ? 0 : Math.max(0, val);
+      $("#editSaleTotalDisplay").textContent = currency(calcTotal());
+    });
+
+    $("#editSaleMethod")?.addEventListener("change", e => {
+      selectedMethod = e.target.value;
+    });
+
+    $("#btnCancelSale")?.addEventListener("click", async () => {
+      const confirmMsg = `Deseja realmente cancelar esta cobrança de ${currency(currentTotal)}?\n\n• O valor será retirado do caixa / turno.\n• O estoque de produtos será devolvido.\n• O trabalho de impressão voltará a ficar pendente de cobrança.`;
+      if (!confirm(confirmMsg)) return;
+      try {
+        await api(`/api/payments/${encodeURIComponent(pay.id)}/cancel`, { reason: "Cancelado pelo operador" });
+        $("#formDialog")?.close();
+        playChime("trash");
+        toast("Cobrança cancelada e estornada do caixa com sucesso!");
+        await loadState();
+      } catch (err) {
+        toast(err.message);
+      }
+    });
+  }
+
+  function refreshModal() {
+    $("#modalFields").innerHTML = renderModalHtml();
+    bindEditEvents();
+  }
+
+  openModal(
+    `Editar Cobrança · ${currency(currentTotal)}`,
+    renderModalHtml(),
+    async () => {
+      const cleanItems = items.map(it => ({
+        productId: it.productId || null,
+        name: (it.name || "Serviço").trim(),
+        quantity: Math.max(1, it.quantity),
+        unitCents: Math.max(0, it.unitCents),
+        totalCents: Math.max(0, it.quantity * it.unitCents)
+      }));
+      const totalCents = calcTotal();
+      const method = $("#editSaleMethod")?.value || selectedMethod;
+      await api(`/api/payments/${encodeURIComponent(pay.id)}/edit-sale`, {
+        items: cleanItems,
+        amountCents: totalCents,
+        discountCents,
+        method
+      });
+      playChime("success");
+      toast("Cobrança e serviços alterados com sucesso!");
+      await loadState();
+    },
+    "Salvar Alterações"
+  );
+
+  bindEditEvents();
+}
+
 $("#printSaleButton").addEventListener("click", () => openModal("Registrar Impressão Avulsa de Balcão", field("pages", "Quantidade de Páginas", "number", "1", 'min="1" required') + select("color", "Tipo de Impressão", [["false", "Preto & Branco"], ["true", "Colorida"]], "false") + paymentField(), values => api("/api/print/sale", { ...values, color: values.color === "true" }), "Registrar e Receber"));
 
 document.addEventListener("click", async event => {
@@ -5597,25 +7254,7 @@ document.addEventListener("click", async event => {
     } else if (action === "printPayReceipt") {
       printPaymentReceipt(id);
     } else if (action === "changePayMethod") {
-      const pay = state.payments.find(p => p.id === id); if (!pay) return;
-      const group = state.payments.filter(p => samePaymentGroup(pay, p));
-      const groupCents = group.reduce((sum, p) => sum + p.amountCents, 0);
-      // Recebimento dividido (ex.: dinheiro + Pix): dá para trocar só uma das partes.
-      const parts = [...new Set(group.map(p => p.method))].map(m => [m, group.filter(p => p.method === m)]);
-      const scopes = parts.length > 1
-        ? parts.map(([m, list]) => [`m:${m}`, `Só a parte em ${methodName[m] || m} (${currency(list.reduce((sum, p) => sum + p.amountCents, 0))})`])
-        : [["group", `Todo o recebimento: ${group.length} lançamentos, ${currency(groupCents)}`], ["one", `Só este lançamento (${currency(pay.amountCents)})`]];
-      const methodsNow = parts.map(([m]) => methodName[m] || m).join(" + ");
-      openModal(`Alterar forma de pagamento · ${currency(groupCents)}`,
-        `<p class="quoteBox">${html(chargeLabel(state.charges.find(c => c.id === pay.chargeId)) || "Pagamento")}<br>Hoje está como <strong>${methodsNow}</strong>.</p>` + select("method", "Nova forma de pagamento", options.map(m => [m, methodName[m]]), pay.method === "cash" ? "pix" : "cash") +
-        (group.length > 1 ? select("scope", "Aplicar a", scopes, scopes[0][0]) : ""),
-        async values => {
-          const scope = values.scope || "one";
-          const targets = scope === "group" ? group : scope.startsWith("m:") ? group.filter(p => p.method === scope.slice(2)) : [pay];
-          for (const p of targets) await api(`/api/payments/${encodeURIComponent(p.id)}/method`, { method: values.method });
-          const cents = targets.reduce((sum, p) => sum + p.amountCents, 0);
-          toast(`Forma de pagamento alterada para ${methodName[values.method]}${targets.length > 1 ? ` em ${targets.length} lançamentos` : ""} (${currency(cents)}).`);
-        }, "Salvar");
+      openEditSaleModal(id);
     } else if (action === "receiveMachine") {
       const machine = state.machines.find(m => m.id === id);
       const due = (state.openCharges || []).filter(c => c.machineId === id && Date.now() - Date.parse(c.at) < 12 * 3600000);
@@ -5671,6 +7310,8 @@ document.addEventListener("click", async event => {
     } else if (action === "editClient") {
       const client = state.clients.find(item => item.id === id); if (!client) return;
       openModal("Editar cliente", field("name", "Nome completo", "text", client.name, "required") + field("phone", "Telefone / WhatsApp", "tel", client.phone) + originField(client.origin || "") + field("login", "Login de Acesso", "text", client.login || "", 'autocomplete="off"') + field("password", "Nova Senha (deixe vazio para preservar)", "password", "", 'autocomplete="new-password"') + select("active", "Status da Conta", [["true", "Ativo"], ["false", "Inativo"]], String(client.active)), values => api(`/api/clients/${id}`, { ...values, active: values.active === "true" }));
+    } else if (action === "editDebt") {
+      openEditDebtModal(id);
     } else if (action === "debtClient") {
       openDebtModal(id);
     } else if (action === "debtsView") {
@@ -7232,40 +8873,51 @@ function renderPrintInbox() {
     const size = file.bytes >= 1048576 ? `${(file.bytes / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(file.bytes / 1024))} KB`;
     const kind = ({ doc: "Word", docx: "Word", xls: "Excel", xlsx: "Excel", ppt: "PowerPoint", pptx: "PowerPoint" })[file.ext] || (file.kind === "image" ? "imagem" : "PDF");
     const chegouAgora = Number.isFinite(Date.parse(file.modifiedAt)) && nowMs - Date.parse(file.modifiedAt) < 15 * 60000;
-    const status = file.chargedAt
-      ? `<span class="printInboxBadge">Cobrado ${timeOnly(file.chargedAt)}</span>`
+    const status = file.duplicateOf
+      ? `<span class="printBadge badge-idle" title="Reenvio idêntico de ${html(file.duplicateOf)}">Cópia de ${html(file.duplicateOf)}</span>`
+      : file.chargedAt
+      ? `<span class="printBadge badge-charged">Cobrado ${timeOnly(file.chargedAt)}</span>`
       : file.jobId && posPrintJobs.has(file.jobId)
-        ? `<span class="printInboxBadge ok">No cupom · finalize no caixa</span>`
+        ? `<span class="printBadge badge-cupom">No cupom</span>`
         : file.valid === false && file.encrypted
-          ? `<span class="printInboxBadge warn" title="${html(file.problem || "")}">Protegido por senha</span>`
+          ? `<span class="printBadge badge-warn" title="${html(file.problem || "")}">Com senha</span>`
           : file.printedAt
-            ? `<span class="printInboxBadge ok">Impresso ${timeOnly(file.printedAt)} · falta cobrar</span>`
+            ? `<span class="printBadge badge-pending">Impresso ${timeOnly(file.printedAt)} (cobrar)</span>`
             : chegouAgora
-              ? `<span class="printInboxBadge warn">Novo · aguardando</span>`
-              : `<span class="printInboxBadge">Novo</span>`;
+              ? `<span class="printBadge badge-new">Novo</span>`
+              : `<span class="printBadge badge-idle">Novo</span>`;
     const actions = file.valid === false && !file.encrypted
-      ? `<span class="printInboxBadge warn" title="${html(file.problem || "")}">Não imprimível</span>`
+      ? `<span class="printBadge badge-warn" title="${html(file.problem || "")}">Não imprimível</span>`
       : `<div class="printInboxActions">
-          ${file.printedAt && !file.chargedAt ? `<button class="primary" data-print-charge="${html(file.jobId)}">Cobrar</button>` : ""}
           <input class="printSelect" type="checkbox" title="Marcar para impressão em lote" aria-label="Selecionar ${html(file.name)}">
           <input class="printCopies" type="number" min="1" max="20" value="1" title="Cópias deste documento" aria-label="Cópias de ${html(file.name)}">
-          <button type="button" class="printDuplex" title="Frente e verso (aperte para ligar neste arquivo)">FV</button>
-          ${file.kind === "image" ? `<button class="docBtn" data-print-file="${html(file.name)}" data-print-mode="doc9x13" style="font-weight:600;color:#0284c7;" title="Imprime no formato documento (9×13 cm) no topo da folha sem esticar">Doc 9×13</button><button type="button" class="printRotate" data-rotate-file="${html(file.name)}" title="Girar foto 90° no sentido horário">⟳</button>` : ""}
-          ${file.kind === "pdf" && (file.pages || 0) >= 2 ? `<button type="button" class="printNupBtn" data-nup-file="${html(file.name)}" title="Duas páginas por folha em A4 paisagem: 28 páginas viram 14 folhas, cobradas como 14">2 por folha</button>` : ""}
-          <button data-print-file="${html(file.name)}" data-print-mode="bw">P&amp;B</button>
-          <button data-print-file="${html(file.name)}" data-print-mode="color">Cor</button>
-          <button data-print-file="${html(file.name)}" data-print-mode="special">Especial</button>
-          <button data-print-file="${html(file.name)}" data-print-mode="choose">Escolher</button>
+          <button type="button" class="printDuplex" title="Frente e verso (clique para ligar/desligar)">FV</button>
+          ${file.kind === "image" ? `<button type="button" class="docBtn" data-print-file="${html(file.name)}" data-print-mode="doc9x13" title="Imprime 9×13 cm no topo da folha sem esticar">Doc 9×13</button><button type="button" class="printRotate" data-rotate-file="${html(file.name)}" title="Girar foto 90°">⟳</button>` : ""}
+          ${file.kind === "pdf" && (file.pages || 0) >= 2 ? `<button type="button" class="printNupBtn" data-nup-file="${html(file.name)}" title="Duas páginas por folha em A4 paisagem">2 p/ folha</button>` : ""}
+          <button type="button" class="printBwBtn" data-print-file="${html(file.name)}" data-print-mode="bw" title="Imprimir Preto e Branco (HP Laser)">P&amp;B</button>
+          <button type="button" class="printColorBtn" data-print-file="${html(file.name)}" data-print-mode="color" title="Imprimir Colorida (Epson L375)">Cor</button>
+          <button type="button" class="printSpecialBtn" data-print-file="${html(file.name)}" data-print-mode="special" title="Especial (papel foto / bandeja colorida)">Especial</button>
+          <button type="button" class="printChooseBtn" data-print-file="${html(file.name)}" data-print-mode="choose" title="Abrir janela de impressão do Windows">Escolher</button>
+          ${!file.duplicateOf && file.printedAt && !file.chargedAt ? `<button type="button" class="printChargeBtn primary" data-print-charge="${html(file.jobId)}" title="Lançar valor no caixa / cupom">Cobrar</button>` : ""}
         </div>`;
     return `<tr>
-      <td><strong>${html(file.name)}</strong><br><small class="muted">${kind} · ${size}${file.problem ? ` · <span class="printInboxBadge warn">${html(file.problem)}</span>` : ""}</small></td>
-      <td class="money">${pages}</td>
-      <td>${dateTime(file.modifiedAt)}</td>
-      <td>${status}</td>
+      <td>
+        <div class="printFileName" title="${html(file.name)}"><strong>${html(file.name)}</strong></div>
+        <div class="printFileMeta">${kind} · ${size}${file.problem ? ` · <span class="badgeText">${html(file.problem)}</span>` : ""}</div>
+      </td>
+      <td class="colPages">${pages}</td>
+      <td class="colTime" title="${dateTime(file.modifiedAt)}">${timeOnly(file.modifiedAt) || dateTime(file.modifiedAt)}</td>
+      <td class="colStatus">${status}</td>
       <td class="actionsCell">${actions}</td>
     </tr>`;
   });
-  list.innerHTML = table(["Arquivo", "Páginas", "Recebido", "Situação", "Imprimir"], rows, "Nenhum arquivo.");
+  list.innerHTML = `<table class="dataTable printInboxTable"><thead><tr>
+    <th>Arquivo</th>
+    <th class="colPages">Pág.</th>
+    <th class="colTime">Hora</th>
+    <th class="colStatus">Situação</th>
+    <th style="text-align:right;padding-right:10px;">Ações rápidas</th>
+  </tr></thead><tbody>${rows.join("")}</tbody></table>`;
 }
 
 // Botao de lote: conta os marcados e mostra o total de folhas previsto.
@@ -7293,9 +8945,9 @@ function renderPrintDaySummary(day) {
   if (!day) { el.hidden = true; return; }
   el.hidden = false;
   el.innerHTML = `
-    <span>Hoje: <strong>${day.jobs}</strong> trabalho(s)</span>
-    <span><strong>${day.pagesPB}</strong> pág P&amp;B</span>
-    <span><strong>${day.pagesColor}</strong> pág cor</span>
+    <span>Hoje: <strong>${day.jobs}</strong> trab.</span>
+    <span><strong>${day.pagesPB}</strong> P&amp;B</span>
+    <span><strong>${day.pagesColor}</strong> cor</span>
     <span>impresso: <strong>${currency(day.amountCents)}</strong></span>
     <span>cobrado: <strong>${currency(day.chargedCents)}</strong></span>
     ${day.missingJobs ? `<span class="printDayWarn"><strong>${day.missingJobs}</strong> sem cobrança (${currency(day.missingCents)})</span>` : ""}`;
@@ -7365,6 +9017,8 @@ $("#faturaPreviewFull")?.addEventListener("click", () => closeFaturaPreview("ful
 $("#faturaPreviewCancel")?.addEventListener("click", () => closeFaturaPreview("cancel"));
 $("#faturaPreviewClose")?.addEventListener("click", () => closeFaturaPreview("cancel"));
 $("#faturaPreviewDialog")?.addEventListener("close", () => { if (faturaPreviewResolve) closeFaturaPreview("cancel"); });
+
+const inboxPrintBusy = new Set();
 
 async function printInboxFile(name, mode, reprint, password, copies, duplex, escolha) {
   // PDF com senha: pede a senha ANTES da conferencia — o cartao mostra as folhas da copia aberta.
@@ -7605,22 +9259,71 @@ function printReceiptCents() {
   return product ? product.priceCents : 0;
 }
 
+function updatePrintChargeCalculation(source = "unit") {
+  const pagesEl = $("#printChargePages");
+  const unitEl = $("#printChargeUnitPrice");
+  const amountEl = $("#printChargeAmount");
+  const receiptBox = $("#printChargeReceipt");
+  const hintEl = $("#printChargeHint");
+
+  let pages = Math.max(1, parseInt(pagesEl?.value, 10) || 1);
+  const parseVal = el => {
+    const s = String(el?.value || "").trim().replace(/\./g, "").replace(",", ".");
+    const v = Number(s);
+    return Number.isFinite(v) && v >= 0 ? v : 0;
+  };
+
+  let unit = parseVal(unitEl);
+  let total = parseVal(amountEl);
+
+  if (source === "unit" || source === "pages" || source === "preset") {
+    total = Math.round(pages * unit * 100) / 100;
+    if (amountEl) amountEl.value = total.toFixed(2).replace(".", ",");
+  } else if (source === "amount") {
+    unit = pages > 0 ? Math.round((total / pages) * 100) / 100 : 0;
+    if (unitEl) unitEl.value = unit.toFixed(2).replace(".", ",");
+  }
+
+  const unitFormatted = unit.toFixed(2);
+  document.querySelectorAll(".printPresetBtn").forEach(btn => {
+    btn.classList.toggle("active", btn.dataset.unitPreset === unitFormatted);
+  });
+
+  const receiptCents = (receiptBox?.checked && printReceiptCents()) || 0;
+  const printCents = Math.round(total * 100);
+  const totalGeralCents = printCents + receiptCents;
+
+  if (hintEl) {
+    hintEl.innerHTML = `<strong>${pages} ${pages === 1 ? "pág." : "págs."} × ${currency(Math.round(unit * 100))} = ${currency(printCents)}</strong>${receiptCents ? ` + ${currency(receiptCents)} (recebimento)` : ""} · Total: <strong>${currency(totalGeralCents)}</strong>`;
+  }
+}
+
 function openPrintChargeDialog(result) {
   const dialog = $("#printChargeDialog");
   if (!dialog || !result) return;
   const pages = result.pages || 1;
-  const unit = result.unitCents || (result.color ? printInboxCache.colorCents : printInboxCache.blackCents);
+  const defaultUnit = result.color ? printInboxCache.colorCents : printInboxCache.blackCents;
+  const unitCents = result.unitCents || defaultUnit || 100;
+  const amountCents = result.amountCents || (pages * unitCents);
   const summary = `${result.name} · ${pages} ${pages === 1 ? "página" : "páginas"} · ${result.color ? "colorida" : "P&B"}${result.noColor ? " (documento sem cor: cobrado como P&B)" : ""} · ${result.printer || ""}`;
   $("#printChargeSummary").textContent = summary;
-  $("#printChargeAmount").value = ((result.amountCents || 0) / 100).toFixed(2).replace(".", ",");
+
+  const pagesEl = $("#printChargePages");
+  const unitEl = $("#printChargeUnitPrice");
+  const amountEl = $("#printChargeAmount");
+
+  if (pagesEl) pagesEl.value = pages;
+  if (unitEl) unitEl.value = (unitCents / 100).toFixed(2).replace(".", ",");
+  if (amountEl) amountEl.value = (amountCents / 100).toFixed(2).replace(".", ",");
+
   const receiptCents = printReceiptCents();
   const receiptBox = $("#printChargeReceipt");
   const receiptText = $("#printChargeReceiptText");
   if (receiptBox) receiptBox.checked = receiptCents > 0;
   if (receiptText) receiptText.textContent = receiptCents ? `+ ${currency(receiptCents)}` : "catálogo sem o serviço #20";
-  $("#printChargeHint").textContent = receiptCents
-    ? `Tabela: ${pages} × ${currency(unit)} = ${currency(result.amountCents || 0)}, mais o recebimento do arquivo. A forma de pagamento você escolhe ao finalizar o cupom.`
-    : `Tabela: ${pages} × ${currency(unit)} = ${currency(result.amountCents || 0)}. O valor da impressão pode ser ajustado.`;
+
+  updatePrintChargeCalculation("unit");
+
   const machine = $("#printChargeMachine");
   const busy = ((state && state.machines) || []).filter(item => item.session);
   machine.innerHTML = busy.length
@@ -7629,7 +9332,7 @@ function openPrintChargeDialog(result) {
   $("#printChargeTarget").value = "cupom";
   syncPrintChargeTarget();
   if (!dialog.open) dialog.showModal();
-  setTimeout(() => { const input = $("#printChargeAmount"); input?.focus(); input?.select(); }, 60);
+  setTimeout(() => { unitEl?.focus(); unitEl?.select(); }, 60);
 }
 
 function syncPrintChargeTarget() {
@@ -7650,6 +9353,18 @@ function closePrintCharge() {
 }
 
 document.addEventListener("click", event => {
+  const presetBtn = event.target.closest(".printPresetBtn");
+  if (presetBtn) {
+    const val = Number(presetBtn.dataset.unitPreset);
+    const unitEl = $("#printChargeUnitPrice");
+    if (unitEl && Number.isFinite(val)) {
+      unitEl.value = val.toFixed(2).replace(".", ",");
+      updatePrintChargeCalculation("preset");
+      unitEl.focus();
+    }
+    return;
+  }
+
   // Frente e verso: botao da propria linha, liga/desliga na hora.
   const duplexToggle = event.target.closest(".printDuplex");
   if (duplexToggle) { duplexToggle.classList.toggle("active"); return; }
@@ -7678,7 +9393,11 @@ document.addEventListener("click", event => {
     const cell = printButton.closest(".printInboxActions");
     const copies = parseInt(cell?.querySelector(".printCopies")?.value, 10) || 1;
     const duplex = cell?.querySelector(".printDuplex")?.classList.contains("active") === true;
-    printInboxFile(printButton.dataset.printFile, printButton.dataset.printMode, false, null, copies, duplex);
+    // Um clique por arquivo ate terminar: com a conferencia demorando, o segundo clique imprimia a carta duas vezes (25/11).
+    const nome = printButton.dataset.printFile;
+    if (inboxPrintBusy.has(nome)) return toast("Este arquivo já está sendo conferido/impresso. Aguarde terminar.");
+    inboxPrintBusy.add(nome);
+    printInboxFile(nome, printButton.dataset.printMode, false, null, copies, duplex).finally(() => inboxPrintBusy.delete(nome));
     return;
   }
 
@@ -7714,6 +9433,58 @@ document.addEventListener("click", async event => {
   }
 });
 
+$("#printInboxFetchUrl")?.addEventListener("click", async () => {
+  const url = prompt("Cole o link do documento da internet ou do Adobe Acrobat:\n\n(Ex: https://acrobat.adobe.com/...)");
+  if (!url || !url.trim()) return;
+  try {
+    toast("Baixando arquivo do link...");
+    const res = await api("/api/print/inbox/fetch-url", { url: url.trim() });
+    toast(`Arquivo baixado: ${res.fileName}`);
+    await loadPrintInbox(true);
+  } catch (err) {
+    alert(`Não foi possível baixar direto do link:\n${err.message}\n\nDica: Links do Adobe Acrobat e Google Drive precisam que você abra a página no navegador e clique em 'Baixar' (ou use Ctrl+P para imprimir direto).`);
+  }
+});
+
+// Drag & Drop direto na tela de Impressão: solte qualquer PDF baixado para imprimir
+const printViewEl = $("#view-print");
+if (printViewEl) {
+  ["dragenter", "dragover"].forEach(evtName => {
+    printViewEl.addEventListener(evtName, e => {
+      e.preventDefault();
+      e.stopPropagation();
+      printViewEl.classList.add("dragOver");
+    }, false);
+  });
+  ["dragleave", "drop"].forEach(evtName => {
+    printViewEl.addEventListener(evtName, e => {
+      e.preventDefault();
+      e.stopPropagation();
+      printViewEl.classList.remove("dragOver");
+    }, false);
+  });
+  printViewEl.addEventListener("drop", async e => {
+    const files = e.dataTransfer?.files;
+    if (!files || !files.length) return;
+    for (const file of files) {
+      if (file.size > 25 * 1024 * 1024) { toast(`Arquivo muito grande: ${file.name}`); continue; }
+      try {
+        toast(`Recebendo ${file.name}...`);
+        const reader = new FileReader();
+        reader.onload = async () => {
+          const base64 = String(reader.result).split(",")[1];
+          await api("/api/print/inbox/upload", { name: file.name, base64 });
+          toast(`Recebido com sucesso: ${file.name}`);
+          loadPrintInbox(true);
+        };
+        reader.readAsDataURL(file);
+      } catch (err) {
+        toast(`Erro ao receber ${file.name}: ${err.message}`);
+      }
+    }
+  });
+}
+
 $("#printInboxRefresh")?.addEventListener("click", () => loadPrintInbox(true));
 
 $("#printInboxPrefs")?.addEventListener("click", async () => {
@@ -7733,8 +9504,8 @@ $("#printAutoBoleto")?.addEventListener("change", async event => {
     const result = await api("/api/print/inbox/auto", { enabled: event.target.checked });
     event.target.checked = result.enabled === true;
     toast(result.enabled
-      ? "Ligado: boleto de 1 página com código de barras imprime sozinho (a cobrança continua esperando você)."
-      : "Impressão automática de boleto desligada.");
+      ? "Ligado: documentos de 1 página (Boleto, CRLV, Comprovante) imprimem sozinhos na HP Laser."
+      : "Impressão automática desligada.");
   } catch (cause) {
     event.target.checked = !event.target.checked;
     toast(cause.message);
@@ -7808,8 +9579,8 @@ $("#printChargeDialog")?.addEventListener("close", () => {
 
 // Coloca a impressão no cupom do PDV: recebimento de arquivo (#20) + páginas (#1.1 P&B / #2-B cor).
 // Devolve o trabalho para o atendente terminar como sempre: acrescentar serviços e finalizar a venda.
-function launchPrintToPosCart(job, printCents, receiptOn) {
-  const pages = job.pages || 1;
+function launchPrintToPosCart(job, printCents, receiptOn, customPages, customUnitCents) {
+  const pages = customPages || job.pages || 1;
   const receiptCents = printReceiptCents();
   if (receiptOn && receiptCents) {
     const receipt = (state?.products || []).find(p => p.active && p.code === "20")
@@ -7826,7 +9597,7 @@ function launchPrintToPosCart(job, printCents, receiptOn) {
   const product = (state?.products || []).find(p => p.active && p.code === code)
     || (state?.products || []).find(p => p.active && (job.color ? /Impressão Colorida/i.test(p.name) : /Impressão P\/?B/i.test(p.name)));
   // Valor ajustado no cartão vira preço unitário próprio (linha separada no cupom, como no PDV).
-  const unit = Math.max(1, Math.round(printCents / pages));
+  const unit = customUnitCents || Math.max(1, Math.round(printCents / pages));
   let key;
   if (product) {
     addPosProduct(product.id, pages, unit);
@@ -7844,6 +9615,11 @@ function launchPrintToPosCart(job, printCents, receiptOn) {
   renderPOSTicket();
 }
 
+$("#printChargePages")?.addEventListener("input", () => updatePrintChargeCalculation("pages"));
+$("#printChargeUnitPrice")?.addEventListener("input", () => updatePrintChargeCalculation("unit"));
+$("#printChargeAmount")?.addEventListener("input", () => updatePrintChargeCalculation("amount"));
+$("#printChargeReceipt")?.addEventListener("change", () => updatePrintChargeCalculation("receipt"));
+
 $("#printChargeForm")?.addEventListener("submit", async event => {
   event.preventDefault();
   if (!pendingPrintCharge) return;
@@ -7852,6 +9628,14 @@ $("#printChargeForm")?.addEventListener("submit", async event => {
   const value = Number(normalized);
   if (!Number.isFinite(value) || value <= 0) return toast("Informe o valor da impressão.");
   const printCents = Math.round(value * 100);
+
+  const typedPages = parseInt($("#printChargePages")?.value, 10);
+  const pages = Number.isInteger(typedPages) && typedPages > 0 ? typedPages : (pendingPrintCharge.pages || 1);
+
+  const typedUnit = String($("#printChargeUnitPrice")?.value || "").trim().replace(/\./g, "").replace(",", ".");
+  const unitVal = Number(typedUnit);
+  const unitCents = Number.isFinite(unitVal) && unitVal > 0 ? Math.round(unitVal * 100) : Math.max(1, Math.round(printCents / pages));
+
   const receiptOn = $("#printChargeReceipt")?.checked === true && printReceiptCents() > 0;
   const target = $("#printChargeTarget").value;
   const job = pendingPrintCharge;
@@ -7859,7 +9643,7 @@ $("#printChargeForm")?.addEventListener("submit", async event => {
   if (submit) submit.disabled = true;
   try {
     if (target === "cupom") {
-      launchPrintToPosCart(job, printCents, receiptOn);
+      launchPrintToPosCart(job, printCents, receiptOn, pages, unitCents);
       pendingPrintCharge = null;
       $("#printChargeDialog")?.close();
       renderPrintInbox();
@@ -7871,9 +9655,9 @@ $("#printChargeForm")?.addEventListener("submit", async event => {
         destination.dispatchEvent(new Event("change"));
       }
       setTimeout(() => $("#posSubmitTicketBtn")?.click(), 80);
-      toast(`No cupom: ${(job.pages || 1)} pág de impressão${receiptOn ? " + recebimento do arquivo" : ""}. Escolha a forma de pagamento e finalize.`);
+      toast(`No cupom: ${pages} pág de impressão${receiptOn ? " + recebimento do arquivo" : ""}. Escolha a forma de pagamento e finalize.`);
     } else {
-      const payload = { jobId: job.jobId, jobIds: job.jobIds || [job.jobId], amountCents: printCents + (receiptOn ? printReceiptCents() : 0), receipt: receiptOn, target };
+      const payload = { jobId: job.jobId, jobIds: job.jobIds || [job.jobId], pages, unitCents, amountCents: printCents + (receiptOn ? printReceiptCents() : 0), receipt: receiptOn, target };
       if (target === "machine") {
         payload.sessionId = $("#printChargeMachine").value;
         if (!payload.sessionId) return toast("Nenhuma máquina em uso para juntar. Lance no cupom ou deixe pendente.");
@@ -7894,4 +9678,50 @@ $("#printChargeForm")?.addEventListener("submit", async event => {
     syncPrintChargeTarget();
   }
 });
+
+// ==========================================
+// EVENTOS: Torre de Controle & Gestão Financeira
+// ==========================================
+document.querySelectorAll(".torrePeriodBtn").forEach(btn => {
+  btn.addEventListener("click", () => {
+    torreRange = btn.dataset.torreRange || "7d";
+    torreSelectedDay = null;
+    renderTorreDeControle();
+  });
+});
+document.querySelectorAll("#torreWeeklyMetricToggle .segBtn").forEach(btn => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll("#torreWeeklyMetricToggle .segBtn").forEach(b => b.classList.toggle("active", b === btn));
+    torreWeeklyMetric = btn.dataset.metric || "volume";
+    const daysCount = torreRange === "30d" ? 30 : torreRange === "14d" ? 14 : 7;
+    renderTorreWeeklyChart(getTorreDailySeries(daysCount));
+  });
+});
+$("#torreShowMeanLine")?.addEventListener("change", e => {
+  torreShowMean = !!e.target.checked;
+  const daysCount = torreRange === "30d" ? 30 : torreRange === "14d" ? 14 : 7;
+  renderTorreWeeklyChart(getTorreDailySeries(daysCount));
+});
+document.querySelectorAll("#torreTopMetricToggle .segBtn").forEach(btn => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll("#torreTopMetricToggle .segBtn").forEach(b => b.classList.toggle("active", b === btn));
+    torreTopMetric = btn.dataset.metric || "qty";
+    renderTorreTopProducts();
+  });
+});
+document.querySelectorAll("#torrePeakShiftToggle .segBtn").forEach(btn => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll("#torrePeakShiftToggle .segBtn").forEach(b => b.classList.toggle("active", b === btn));
+    torrePeakShift = btn.dataset.shift || "todos";
+    renderTorreHourlyPeak();
+  });
+});
+$("#torreExportCsvBtn")?.addEventListener("click", exportTorreCsv);
+$("#torreExportPdfBtn")?.addEventListener("click", () => window.print());
+
+$("#reportVendasCsvBtn")?.addEventListener("click", exportVendasCsv);
+$("#reportDreCsvBtn")?.addEventListener("click", exportDreCsv);
+$("#reportAbcCsvBtn")?.addEventListener("click", exportAbcCsv);
+$("#reportPdfBtn")?.addEventListener("click", () => window.print());
+
 

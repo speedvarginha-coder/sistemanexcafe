@@ -267,3 +267,64 @@ test("queda de energia: db.json ilegivel sobe com o backup valido mais recente s
   assert.throws(() => createApp({ dataDir, backupDir: bk }), /nenhum backup valido/);
   fs.rmSync(dataDir, { recursive: true, force: true });
 });
+
+test("anti-duplicidade: rejeita reenvios com (1) ou copia no manual e no auto", async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "lanhouse-antidup-"));
+  const inboxDir = fs.mkdtempSync(path.join(os.tmpdir(), "lanhouse-antidup-inbox-"));
+  const pdfBytes = Buffer.concat([Buffer.from("%PDF-1.4 teste boleto"), Buffer.alloc(16)]);
+  fs.writeFileSync(path.join(inboxDir, "boleto-sandra.pdf"), pdfBytes);
+  fs.writeFileSync(path.join(inboxDir, "boleto-sandra (1).pdf"), pdfBytes);
+
+  const printRunner = {
+    info: async () => ({ ok: true, pages: 1, valid: true }),
+    print: async () => ({ ok: true, pages: 1 }),
+    inbox: async () => ({
+      ok: true,
+      files: [
+        { name: "boleto-sandra.pdf", bytes: pdfBytes.length, ext: "pdf", kind: "pdf", pages: 1, valid: true, modifiedAt: new Date().toISOString() },
+        { name: "boleto-sandra (1).pdf", bytes: pdfBytes.length, ext: "pdf", kind: "pdf", pages: 1, valid: true, modifiedAt: new Date().toISOString() }
+      ]
+    })
+  };
+
+  const server = createApp({ dataDir, backupDir: path.join(dataDir, "bk"), printRunner });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  let cookie = "";
+  async function request(route, data) {
+    const headers = {};
+    if (cookie) headers.cookie = cookie;
+    if (data !== undefined) { headers["content-type"] = "application/json"; headers.origin = base; }
+    const response = await fetch(base + route, { method: data === undefined ? "GET" : "POST", headers, body: data === undefined ? undefined : JSON.stringify(data) });
+    return { status: response.status, payload: await response.json(), cookie: response.headers.get("set-cookie") };
+  }
+  try {
+    await request("/api/setup", { name: "admin", password: "senha-teste-123" });
+    cookie = (await request("/api/login", { name: "admin", password: "senha-teste-123" })).cookie.split(";")[0];
+    await request("/api/settings/print-route", { black: "HP Laser MFP 432 PCL6", color: "HP Laser MFP 432 PCL6", inboxDir });
+
+    // 1. Imprime o primeiro arquivo normalmente
+    const p1 = await request("/api/print/inbox/print", { name: "boleto-sandra.pdf", mode: "bw" });
+    assert.equal(p1.status, 200);
+
+    // 2. Tenta imprimir o reenvio (1) sem reprint: deve barrar com 409
+    const p2 = await request("/api/print/inbox/print", { name: "boleto-sandra (1).pdf", mode: "bw" });
+    assert.equal(p2.status, 409);
+    assert.match(p2.payload.error, /ja foi impresso/i);
+
+    // 3. No GET /api/print/inbox, o arquivo (1) deve ser apontado como duplicateOf
+    const inbox = await request("/api/print/inbox");
+    assert.equal(inbox.status, 200);
+    const dup = inbox.payload.files.find(f => f.name === "boleto-sandra (1).pdf");
+    assert.ok(dup);
+    assert.equal(dup.duplicateOf, "boleto-sandra.pdf");
+
+    // 4. Se o atendente forcar a reimpressao explicita com reprint: true, permite
+    const pReprint = await request("/api/print/inbox/print", { name: "boleto-sandra (1).pdf", mode: "bw", reprint: true });
+    assert.equal(pReprint.status, 200);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(inboxDir, { recursive: true, force: true });
+  }
+});

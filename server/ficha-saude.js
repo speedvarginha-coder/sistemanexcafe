@@ -177,7 +177,10 @@ function evaluateHealth(input, now = new Date()) {
     const fix = "Publicar o post da semana (esteira de posts, nesta aba)";
     if (!input.posts.ok) add("recent_post", "Post recente no Google", "important", "unknown", unreadable("os posts", input.posts), fix);
     else {
-      const ages = input.posts.value.filter(p => !p.state || p.state === "LIVE").map(p => ageDays(p.createTime, now)).filter(a => a !== null);
+      const ages = input.posts.value.filter(p => !p.state || p.state === "LIVE").map(p => {
+        const time = (p.state === "LIVE" && p.scheduledTime) ? p.scheduledTime : p.createTime;
+        return ageDays(time, now);
+      }).filter(a => a !== null && a >= 0);
       const newest = ages.length ? Math.min(...ages) : null;
       add("recent_post", "Post recente no Google", "important", newest !== null && newest <= CFG.recentPostDays ? "pass" : "fail",
         newest === null ? `Nenhum post publicado, o recomendado é um nos últimos ${CFG.recentPostDays} dias` : `Último post há ${plural(Math.floor(newest), "dia")}, o recomendado é até ${CFG.recentPostDays} dias`, fix);

@@ -1,5 +1,6 @@
 const fsp = require("node:fs/promises");
 const path = require("node:path");
+const { execFile } = require("node:child_process");
 
 // Pasta ativa de marketing da Speed. O SpeedGeo chega por juncao (integracoes\speedgeo -> Google Drive).
 const DEFAULT_MARKETING_SOURCE = "D:\\Gestão Speed Financeira Marketing\\marketing";
@@ -42,7 +43,14 @@ async function syncMarketing({ source = DEFAULT_MARKETING_SOURCE, dest }) {
     const from = path.join(source, rule.from);
     let files;
     try { files = await walk(from, rule.from !== ""); }
-    catch (cause) { result.errors.push(`${rule.from || "raiz"}: ${cause.code === "ENOENT" ? "pasta de origem não encontrada" : cause.message}`); continue; }
+    catch (cause) {
+      if (rule.from === "integracoes/speedgeo" && (cause.code === "EPERM" || cause.code === "ENOENT")) {
+        // Junção para o Google Drive L: só é visível na sessão do usuário
+        continue;
+      }
+      result.errors.push(`${rule.from || "raiz"}: ${cause.code === "ENOENT" ? "pasta de origem não encontrada" : cause.message}`);
+      continue;
+    }
     for (const rel of files.filter(rule.match)) {
       const destRel = `${rule.to}/${rel}`;
       try {
@@ -76,6 +84,24 @@ async function syncMarketing({ source = DEFAULT_MARKETING_SOURCE, dest }) {
       } catch (cause) { result.errors.push(`${destRel}: ${cause.message}`); }
     }
   }
+
+  // Gera automaticamente o estudo de volume de palavras-chave a partir das planilhas sincronizadas
+  try {
+    const scriptPalavras = path.join(path.dirname(__dirname), "scripts", "gerar_dados_palavras.py");
+    await new Promise(resolve => {
+      execFile("python", [scriptPalavras], { windowsHide: true }, (err, stdout) => {
+        if (!err) {
+          result.palavras = (stdout || "").trim();
+        } else {
+          result.errors.push(`gerar_dados_palavras: ${err.message}`);
+        }
+        resolve();
+      });
+    });
+  } catch (cause) {
+    result.errors.push(`gerar_dados_palavras: ${cause.message}`);
+  }
+
   return result;
 }
 

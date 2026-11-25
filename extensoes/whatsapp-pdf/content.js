@@ -62,26 +62,34 @@
   function pareceImprimivel(msg) {
     const mimetype = String(msg.mimetype || msg.mediaData?.mimetype || "").toLowerCase();
     const nome = String(nomeDoArquivo(msg));
-    if (/^image\/(gif|tiff)$/i.test(mimetype)) return false;
-    if (msg.type === "sticker" || msg.type === "video" || msg.type === "audio") return false;
+    if (/^image\/(gif|tiff)$/i.test(mimetype) || /^(audio|video)\//i.test(mimetype)) return false;
+    // "ptt" e a mensagem de voz do WhatsApp.
+    if (["sticker", "video", "audio", "ptt"].includes(msg.type)) return false;
     if (msg.type === "document" || msg.type === "image") return true;
     return mimetype === "application/pdf" || IMAGEM_MIME.test(mimetype) || ARQUIVO_EXT.test(nome);
   }
 
-  async function ehBlobImprimivel(blob, nome) {
-    const tipo = String(blob.type || "").toLowerCase();
-    if (/pdf/i.test(tipo) || /\.pdf$/i.test(String(nome || ""))) return true;
-    if (IMAGEM_MIME.test(tipo) || /\.(jpe?g|png|webp)$/i.test(String(nome || ""))) return true;
+  // Tipo de verdade pelos primeiros bytes. Nome e mimetype nao servem: audio de voz e
+  // video sem nome ganhavam "arquivo-123.pdf" e caiam na fila como PDF falso.
+  async function tipoReal(blob) {
     try {
-      const cabecalho = new Uint8Array(await blob.slice(0, 4).arrayBuffer());
-      if (cabecalho[0] === 0x25 && cabecalho[1] === 0x50 && cabecalho[2] === 0x44 && cabecalho[3] === 0x46) return true; // %PDF
-      if (cabecalho[0] === 0xff && cabecalho[1] === 0xd8) return true; // JPEG
-      if (cabecalho[0] === 0x89 && cabecalho[1] === 0x50 && cabecalho[2] === 0x4e && cabecalho[3] === 0x47) return true; // PNG
-      if (cabecalho[0] === 0x52 && cabecalho[1] === 0x49 && cabecalho[2] === 0x46 && cabecalho[3] === 0x46) return true; // RIFF (WebP)
+      const b = new Uint8Array(await blob.slice(0, 12).arrayBuffer());
+      const texto = (inicio, tamanho) => String.fromCharCode(...b.slice(inicio, inicio + tamanho));
+      if (texto(0, 4) === "%PDF") return "pdf";
+      if (b[0] === 0xff && b[1] === 0xd8) return "jpeg";
+      if (b[0] === 0x89 && texto(1, 3) === "PNG") return "png";
+      if (texto(0, 4) === "RIFF" && texto(8, 4) === "WEBP") return "webp"; // RIFF sozinho tambem e WAV/AVI
     } catch {
-      return false;
+      return null;
     }
-    return false;
+    return null;
+  }
+
+  // Nome com a extensao do conteudo: "comprovante.pdf" que e foto vira "comprovante.jpeg".
+  function comExtensao(nome, tipo) {
+    const atual = (String(nome).match(/\.(pdf|jpe?g|png|webp)$/i) || [])[1];
+    if (atual && atual.toLowerCase().replace("jpg", "jpeg") === tipo) return nome;
+    return `${String(nome).replace(/\.(pdf|jpe?g|png|webp)$/i, "")}.${tipo}`;
   }
 
   function ehGrupo(msg) {
@@ -107,12 +115,14 @@
         try {
           const blob = await window.WPP.chat.downloadMedia(id);
           if (blob && blob.size > 0) {
-            if (!(await ehBlobImprimivel(blob, nome))) {
+            const tipo = await tipoReal(blob);
+            if (!tipo) {
               console.log(`[Nexcafe] ignorado (nao e PDF nem foto): ${nome}`);
               return;
             }
-            salvar(blob, nomeFinal);
-            console.log(`[Nexcafe] arquivo baixado: ${nomeFinal} (${blob.size} bytes)`);
+            const nomeSalvo = comExtensao(nomeFinal, tipo);
+            salvar(blob, nomeSalvo);
+            console.log(`[Nexcafe] arquivo baixado: ${nomeSalvo} (${blob.size} bytes)`);
             return;
           }
         } catch (erro) {

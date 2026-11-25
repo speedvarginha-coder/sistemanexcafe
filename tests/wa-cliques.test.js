@@ -19,6 +19,20 @@ test("wa-cliques: cidade só pelos guias e páginas de cidade", () => {
     ["Home", "Guia", "Blog", "Página da cidade", "Página de produto"]);
 });
 
+test("wa-cliques: links /w/ contam só por origem, e o botão do site vira a origem Site", () => {
+  const { origemDoCaminho, SITE } = require("../server/wa-cliques");
+  assert.equal(origemDoCaminho("/w/instagram"), "Instagram (bio)");
+  assert.equal(origemDoCaminho("/w/ficha"), "Ficha do Google");
+  assert.equal(origemDoCaminho("/w/story-folha"), "Story caixinha · FOLHA");
+  assert.equal(origemDoCaminho("/w/nova-origem"), "Link nova-origem");
+  assert.equal(origemDoCaminho("/guia/consignado-clt-alfenas.html"), SITE);
+  const r = resumir({ "2026-11-18": { "/w/instagram": 3, "/w/impresso": 1, "/fgts.html": 2, "/__teste__": 9 } }, { cidades: CIDADES });
+  assert.equal(r.total, 2, "total continua sendo só o botão do site");
+  assert.equal(r.totalLinks, 4);
+  assert.deepEqual(r.origens, [{ origem: "Instagram (bio)", cliques: 3 }, { origem: SITE, cliques: 2 }, { origem: "Material impresso", cliques: 1 }]);
+  assert.ok(!r.paginas.some(p => p.caminho.startsWith("/w/")), "link curto não aparece como página");
+});
+
 test("wa-cliques: resumo por cidade e página, sem testes e sem dias antigos", () => {
   const dias = {
     "2026-10-01": { "/guia/consignado-clt-alfenas.html": 9 },

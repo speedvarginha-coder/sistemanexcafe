@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { createApp } = require("../server/app");
-const { measureGeogrid, gridPoints, DEFAULT_CENTER } = require("../server/geogrid");
+const { measureGeogrid, gridPoints, DEFAULT_CENTER, DEFAULT_TERMS } = require("../server/geogrid");
 
 // Google Places simulado: a Speed cai de posicao conforme o ponto se afasta para o sul.
 function fakePlaces(log) {
@@ -95,7 +95,7 @@ test("geogrid: rotas do painel guardam a chave sem devolve-la, medem e registram
     const view = run.payload.geogrid;
     assert.equal(view.runs.length, 1);
     assert.equal(view.runs[0].trigger, "manual");
-    assert.equal(view.runs[0].terms.length, 4);
+    assert.equal(view.runs[0].terms.length, DEFAULT_TERMS.length, "mede todos os termos configurados");
     assert.ok(log.filter(item => item.body?.textQuery).every(item => !/varginha/i.test(item.body.textQuery) || /speed financeira/i.test(item.body.textQuery)), "termos da grade sem cidade");
     const state = (await request("/api/state")).payload;
     assert.equal(JSON.stringify(state).includes("chave-de-teste-123456789"), false);

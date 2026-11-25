@@ -156,3 +156,54 @@ test("gmb-api: calendario real tem texto, arte publica e botao em todo post do s
   assert.equal(new Set(plano.map(p => p.data)).size, plano.length, "uma data por post");
   delete global.window;
 });
+
+test("gmb-api: lista avaliacoes e responde comentarios com formatacao correta", async () => {
+  const { listReviews, replyReview, deleteReviewReply } = require("../server/gmb-api");
+  const chamadas = [];
+  const fake = async (url, init = {}) => {
+    chamadas.push({ url, method: init.method || "GET", body: init.body ? JSON.parse(init.body) : null });
+    if (url.includes("/reviews?")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          reviews: [
+            {
+              name: "accounts/111/locations/901/reviews/rev-001",
+              reviewer: { displayName: "Maria Silva" },
+              starRating: "FIVE",
+              comment: "Melhor lan house de Varginha, imprimi meus boletos e fui muito bem atendida!",
+              createTime: "2026-11-10T14:00:00Z"
+            }
+          ],
+          averageRating: 5.0,
+          totalReviewCount: 1
+        })
+      };
+    }
+    if (url.includes("/reviews/rev-001/reply") && init.method === "PUT") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ comment: init.body ? JSON.parse(init.body).comment : "", updateTime: "2026-11-19T10:00:00Z" })
+      };
+    }
+    if (url.includes("/reviews/rev-001/reply") && init.method === "DELETE") {
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }
+    return { ok: false, status: 404, json: async () => ({ error: "not found" }) };
+  };
+
+  const lista = await listReviews({ accessToken: "token-x", accountName: "accounts/111", locationName: "locations/901", fetchImpl: fake });
+  assert.equal(lista.reviews.length, 1);
+  assert.equal(lista.reviews[0].reviewId, "rev-001");
+  assert.equal(lista.reviews[0].reviewer.displayName, "Maria Silva");
+  assert.equal(lista.reviews[0].numericRating, 5);
+
+  const resposta = await replyReview({ accessToken: "token-x", accountName: "accounts/111", locationName: "locations/901", reviewId: "rev-001", comment: "Muito obrigado, Maria!", fetchImpl: fake });
+  assert.equal(resposta.ok, true);
+  assert.equal(resposta.comment, "Muito obrigado, Maria!");
+
+  const remocao = await deleteReviewReply({ accessToken: "token-x", accountName: "accounts/111", locationName: "locations/901", reviewId: "rev-001", fetchImpl: fake });
+  assert.equal(remocao.ok, true);
+});

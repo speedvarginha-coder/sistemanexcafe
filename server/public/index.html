@@ -24,7 +24,8 @@
 
   <meta name="theme-color" content="#FFDF00">
 
-  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/fonts.css?v=20261119h">
+  <link rel="stylesheet" href="/styles.css?v=20261119m">
 
 </head>
 
@@ -253,6 +254,14 @@
             <button type="button" class="sub-nav-btn" data-mkt-tab="palavras">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
               <span>Pesquisa SEO</span>
+            </button>
+            <button type="button" class="sub-nav-btn" data-mkt-direct="geotag" id="sideNavGeotag">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+              <span>SEO Imagem AI (GPS)</span>
+            </button>
+            <button type="button" class="sub-nav-btn" data-mkt-direct="reviews" id="sideNavReviews">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+              <span>Avaliações Google (IA)</span>
             </button>
           </div>
 
@@ -1338,53 +1347,55 @@
         <!-- Visão: Impressão (fila da pasta de recebimento) -->
 
         <section id="view-print" class="view" hidden>
-
-          <div class="sectionHead">
-
-            <div>
-
+          <div class="printInboxHeaderBar">
+            <div class="printInboxHeaderTitle">
               <h2>Impressão</h2>
-
-              <p>Arquivos que chegaram pelo WhatsApp e pela internet. Um clique imprime na impressora certa e já prepara a cobrança.</p>
-
+              <span class="printInboxSubtitle">WhatsApp &amp; Internet</span>
             </div>
 
-            <button id="printInboxRefresh" type="button" class="secondaryBtn">Atualizar pasta</button>
+            <div class="printInboxHeaderActions">
+              <label class="compactCheck printAutoToggle" title="Documentos de 1 página (Boleto, CRLV, Comprovante) que chegam na pasta são impressos automaticamente na HP Laser P&amp;B">
+                <input type="checkbox" id="printAutoBoleto">
+                <span>1 pág auto (Boleto/CRLV)</span>
+              </label>
+              <button id="printInboxFetchUrl" type="button" class="compactBtn secondaryBtn" title="Baixar arquivo a partir de um link da internet ou do Adobe Acrobat">🔗 Colar Link</button>
+              <button id="printInboxRefresh" type="button" class="compactBtn secondaryBtn" title="Ler arquivos novos da pasta">↻ Atualizar pasta</button>
+              <button id="printInboxPrefs" type="button" class="compactBtn secondaryBtn" title="Configurar bandeja e papel da impressora colorida">Preferências colorida</button>
 
-            <button id="printInboxPrefs" type="button" class="secondaryBtn">Preferências da colorida</button>
-
-            <button id="printBatchBtn" type="button" class="primary" disabled title="Marque a caixa de cada arquivo e imprima tudo de uma vez">Imprimir selecionados</button>
-
-            <button id="printDocGridBtn" type="button" class="primary" disabled style="background:#0284c7;border-color:#0284c7;" title="Junta as fotos selecionadas (1 a 4) em 1 única folha no formato documento 9x13 cm">Juntar Documento (Grade 9×13)</button>
-
-            <label class="printGridCopies">Cópias da folha <input id="printDocGridCopies" type="number" min="1" max="20" value="1" title="Quantas cópias da folha montada sairão na impressora (confira antes de imprimir para não desperdiçar)" aria-label="Cópias da folha de documentos"></label>
-
-            <label class="printAutoToggle"><input type="checkbox" id="printAutoBoleto"> Boleto de 1 página imprime sozinho</label>
-
+              <div class="printInboxBatchGroup">
+                <button id="printBatchBtn" type="button" class="compactBtn primary" disabled title="Marque a caixa de cada arquivo e imprima tudo de uma vez">Imprimir selecionados</button>
+                <button id="printDocGridBtn" type="button" class="compactBtn docGridBtn" disabled title="Junta as fotos selecionadas (1 a 4) em 1 folha A4 no formato documento 9×13 cm">Juntar Doc (Grade 9×13)</button>
+                <label class="compactGridCopies printGridCopies" title="Cópias da folha montada">
+                  <span>Cópias:</span>
+                  <input id="printDocGridCopies" type="number" min="1" max="20" value="1" aria-label="Cópias da folha de documentos">
+                </label>
+              </div>
+            </div>
           </div>
 
-          <div class="printInboxRoute">
-
-            <span>P&amp;B: <strong id="printInboxBlack">-</strong></span>
-
-            <span>Colorida: <strong id="printInboxColor">-</strong></span>
-
-            <span id="printInboxFolder" class="printInboxFolder">-</span>
-
+          <div class="printInboxMetaBar">
+            <div class="printInboxPrinters">
+              <span><strong>P&amp;B:</strong> <span id="printInboxBlack">-</span> (R$ 1,00/pág)</span>
+              <span class="metaDivider">·</span>
+              <span><strong>Cor:</strong> <span id="printInboxColor">-</span> (R$ 2,00/pág)</span>
+              <span class="metaDivider">·</span>
+              <span id="printInboxFolder" class="printInboxFolder" title="">-</span>
+            </div>
+            <div id="printDaySummary" class="printDaySummaryInline" hidden></div>
           </div>
 
-          <div id="printDaySummary" class="printDaySummary" hidden></div>
-
-          <div class="filterRow">
-
-            <input id="printInboxSearch" type="search" placeholder="Buscar arquivo pelo nome...">
-
-            <label><input type="checkbox" id="printInboxOnlyNew" checked> Só o que ainda não foi cobrado</label>
-
+          <div class="printInboxFilterBar">
+            <div class="printSearchBox">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+              <input id="printInboxSearch" type="search" placeholder="Buscar arquivo por nome ou tipo...">
+            </div>
+            <label class="compactCheck">
+              <input type="checkbox" id="printInboxOnlyNew" checked>
+              <span>Só o que ainda não foi cobrado</span>
+            </label>
           </div>
 
-          <div id="printInboxList" class="tableWrap"></div>
-
+          <div id="printInboxList" class="printInboxTableWrap"></div>
         </section>
 
         <!-- Visão: Produtos -->
@@ -1535,83 +1546,258 @@
 
         <!-- Visão: Central Executiva, DRE & Relatórios -->
 
-        <!-- Visão: Painel da Loja (gestão do dono) -->
+        <!-- Visão: Painel da Loja (Torre de Controle - Gestão do Dono) -->
         <section id="view-gestao" class="view" hidden>
 
-          <div class="gestaoBoard">
-
-            <div class="gestaoMain">
-
-              <article class="cupomCard" id="gestaoCupom" aria-label="Balanço de hoje">
-
-                <div class="cupomHead">
-                  <span class="cupomStore">Nexcafé · Speed Financeira</span>
-                  <span class="cupomStamp" id="gestaoCupomStamp">—</span>
-                </div>
-
-                <div class="cupomTear"></div>
-
-                <dl class="cupomLines" id="gestaoCupomLines"></dl>
-
-                <div class="cupomTear"></div>
-
-                <div class="cupomPunch" id="gestaoCupomPunch">—</div>
-
-                <p class="cupomFoot">Balanço interno da loja · não é documento fiscal</p>
-
-              </article>
-
-              <div class="gestaoBills">
-                <div class="gestaoCardHead">
-                  <h3>Contas chegando</h3>
-                  <button type="button" class="secondaryBtn" data-view-go="expenses">Ver despesas</button>
-                </div>
-                <ul class="gestaoBillsList" id="gestaoBillsList"></ul>
+          <!-- Topo da Torre de Controle: Título, Filtro de Dias e Botões -->
+          <div class="torreHeaderBar">
+            <div class="torreHeaderTitle">
+              <h2>Torre de Controle</h2>
+              <span class="torreSubtitle">Faturamento, equilíbrio financeiro e ações prioritárias</span>
+            </div>
+            <div class="torreHeaderActions">
+              <div class="torrePeriodSelector" id="torrePeriodSelector">
+                <button type="button" class="torrePeriodBtn active" data-torre-range="7d">7 dias</button>
+                <button type="button" class="torrePeriodBtn" data-torre-range="14d">14 dias</button>
+                <button type="button" class="torrePeriodBtn" data-torre-range="30d">30 dias</button>
               </div>
-
+              <button type="button" id="torreExportCsvBtn" class="compactBtn secondaryBtn">Exportar CSV</button>
+              <button type="button" id="torreExportPdfBtn" class="compactBtn secondaryBtn goldBtn">Baixar PDF</button>
+              <button type="button" id="torreOpenPosBtn" class="compactBtn primary" data-view-go="cash">Abrir PDV (F2)</button>
             </div>
-
-            <div class="gestaoSide">
-
-              <article class="gestaoGoalCard">
-                <div class="gestaoGoalTop"><span>Meta do dia</span><strong id="gestaoDayTarget">—</strong></div>
-                <div class="gestaoGoalBar"><div id="gestaoDayBar"></div></div>
-                <div class="gestaoGoalMeta"><span id="gestaoDayActual">—</span><span id="gestaoDayPct">—</span></div>
-              </article>
-
-              <article class="gestaoGoalCard month">
-                <div class="gestaoGoalTop"><span>Meta do mês</span><strong id="gestaoMonthTarget">—</strong></div>
-                <div class="gestaoGoalBar"><div id="gestaoMonthBar" class="month"></div></div>
-                <div class="gestaoGoalMeta"><span id="gestaoMonthActual">—</span><span id="gestaoMonthPct">—</span></div>
-              </article>
-
-              <article class="gestaoAlerts" id="gestaoAlerts" hidden></article>
-
-              <nav class="gestaoShortcuts" aria-label="Atalhos da gestão">
-                <span class="gestaoShortcutsLabel">Ir para</span>
-                <button type="button" data-view-go="reports">Relatórios</button>
-                <button type="button" data-view-go="expenses">Despesas</button>
-                <button type="button" data-view-go="plan">Plano de ação</button>
-                <button type="button" data-view-go="leads">Financeira</button>
-                <button type="button" data-view-go="products">Catálogo</button>
-                <button type="button" data-view-go="marketing">Marketing</button>
-              </nav>
-
-            </div>
-
           </div>
+
+          <!-- Faixa de 4 KPIs Executivos Principais -->
+          <div class="torreKpisGrid">
+            <div class="torreKpiCard">
+              <div class="torreKpiTop">
+                <span>Ponto de equilíbrio (Mês)</span>
+                <span class="torreKpiTag good" id="torreBreakevenPct">100%</span>
+              </div>
+              <div class="torreKpiValue good" id="torreBreakevenVal">+R$ 0,00</div>
+              <div class="torreKpiSub" id="torreBreakevenSub">Contas pagas · Receita R$ 0,00</div>
+            </div>
+
+            <div class="torreKpiCard">
+              <div class="torreKpiTop">
+                <span id="torreRevTitle">Faturamento (7 dias)</span>
+                <span class="torreKpiTag" id="torreRevTrend">-</span>
+              </div>
+              <div class="torreKpiValue" id="torreRevVal">R$ 0,00</div>
+              <div class="torreKpiSub" id="torreRevSub">Hoje R$ 0,00 · Meta: R$ 500,00/dia</div>
+            </div>
+
+            <div class="torreKpiCard">
+              <div class="torreKpiTop">
+                <span>Volume de saída &amp; Ticket</span>
+                <span class="torreKpiTag" id="torreOrdersTag">0 pedidos</span>
+              </div>
+              <div class="torreKpiValue" id="torreItemsVal">0 itens</div>
+              <div class="torreKpiSub" id="torreTicketSub">Ticket médio hoje: R$ 0,00 · 0 PCs ativos</div>
+            </div>
+
+            <div class="torreKpiCard torreActionCard">
+              <div class="torreKpiTop">
+                <span>Ações prioritárias</span>
+              </div>
+              <div class="torreActionList">
+                <div class="torreActionItem" data-view-go="clients" data-pending="debt" title="Cobranças pendentes de clientes">
+                  <span class="torreActionDot bad"></span>
+                  <span class="torreActionLabel">Cobrar fiado</span>
+                  <strong id="torreFiadoVal" class="bad">R$ 0,00</strong>
+                </div>
+                <div class="torreActionItem" data-view-go="print" title="Fila de documentos aguardando">
+                  <span class="torreActionDot info"></span>
+                  <span class="torreActionLabel">Fila de impressão</span>
+                  <strong id="torrePrintVal">0 trab.</strong>
+                </div>
+                <div class="torreActionItem" data-view-go="products" data-pending="stock" title="Produtos com estoque baixo ou zerado">
+                  <span class="torreActionDot warn"></span>
+                  <span class="torreActionLabel">Estoque crítico</span>
+                  <strong id="torreStockVal">0 itens</strong>
+                </div>
+                <div class="torreActionItem" data-view-go="expenses" data-pending="late" title="Contas e boletos a vencer">
+                  <span class="torreActionDot bad"></span>
+                  <span class="torreActionLabel" id="torreBillsLabel">Contas a vencer</span>
+                  <strong id="torreBillsVal">R$ 0,00</strong>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Seção 1: Volume de Vendas por Dia — Última Semana (D3/SVG Vetorial) -->
+          <div class="torreSectionCard">
+            <div class="torreSectionHead">
+              <div>
+                <h3>Volume de Vendas por Dia — Última Semana</h3>
+                <span class="muted" id="torreWeeklySubtitle">Passe o mouse para detalhar ou clique em uma barra para fixar o dia</span>
+              </div>
+              <div class="torreChartControls">
+                <div class="segmentedToggle" id="torreWeeklyMetricToggle">
+                  <button type="button" class="segBtn active" data-metric="volume">Itens vendidos</button>
+                  <button type="button" class="segBtn" data-metric="faturamento">Faturamento (R$)</button>
+                  <button type="button" class="segBtn" data-metric="pedidos">Pedidos</button>
+                </div>
+                <label class="compactCheck" style="margin-left: 8px;">
+                  <input type="checkbox" id="torreShowMeanLine" checked>
+                  <span>Linha de média</span>
+                </label>
+              </div>
+            </div>
+            <div class="torreWeeklySvgWrap" id="torreWeeklySvgWrap"></div>
+            <div class="torreDayDetailStrip" id="torreDayDetailStrip" hidden></div>
+          </div>
+
+          <!-- Seção 2: Fluxo de Caixa Diário e Saldo Acumulado -->
+          <div class="torreSectionCard">
+            <div class="torreSectionHead">
+              <div>
+                <h3>Fluxo de Caixa Diário e Saldo Acumulado</h3>
+                <span class="muted">Entradas de vendas/comissões vs. Saídas e sangrias (7 dias)</span>
+              </div>
+              <div class="torreCashFlowKpis">
+                <span class="cashKpi good">Entradas no período: <strong id="torreCashEntradas">+R$ 0,00</strong></span>
+                <span class="cashKpi bad">Saídas &amp; Despesas: <strong id="torreCashSaidas">-R$ 0,00</strong></span>
+                <span class="cashKpi net">Saldo líquido: <strong id="torreCashSaldo">+R$ 0,00</strong></span>
+              </div>
+            </div>
+            <div class="torreCashSvgWrap" id="torreCashSvgWrap"></div>
+            <div class="torreCashLegend">
+              <span><i class="dot green"></i> Entradas (Vendas e comissões)</span>
+              <span><i class="dot red"></i> Saídas &amp; Despesas</span>
+              <span><i class="line black"></i> Saldo Acumulado</span>
+            </div>
+          </div>
+
+          <!-- Seção 3: Grid 2x2 com Performance da Equipe, Formas de Pgto, Mais Vendidos e Horários -->
+          <div class="torreGrid2x2">
+            <!-- Performance da Equipe -->
+            <div class="torreModuleCard">
+              <div class="torreModuleHead">
+                <h4>Performance da Equipe</h4>
+                <span class="muted">Inspeção de vendas no balcão</span>
+              </div>
+              <div id="torreTeamList" class="torreTeamList"></div>
+            </div>
+
+            <!-- Formas de Pagamento de Hoje -->
+            <div class="torreModuleCard">
+              <div class="torreModuleHead">
+                <h4>Recebimentos de Hoje por Forma de Pagamento</h4>
+                <span class="muted">Divisão no caixa</span>
+              </div>
+              <div id="torrePayMethodsGrid" class="torrePayMethodsGrid"></div>
+            </div>
+
+            <!-- Produtos Mais Vendidos -->
+            <div class="torreModuleCard">
+              <div class="torreModuleHead">
+                <h4>Produtos e Serviços Mais Vendidos</h4>
+                <div class="segmentedToggle small" id="torreTopMetricToggle">
+                  <button type="button" class="segBtn active" data-metric="qty">Quantidade</button>
+                  <button type="button" class="segBtn" data-metric="revenue">Receita (R$)</button>
+                </div>
+              </div>
+              <div id="torreTopProductsList" class="torreTopProductsList"></div>
+            </div>
+
+            <!-- Horários de Pico -->
+            <div class="torreModuleCard">
+              <div class="torreModuleHead">
+                <h4>Horários de Pico &amp; Movimento</h4>
+                <div class="segmentedToggle small" id="torrePeakShiftToggle">
+                  <button type="button" class="segBtn active" data-shift="todos">Dia todo</button>
+                  <button type="button" class="segBtn" data-shift="manha">Manhã</button>
+                  <button type="button" class="segBtn" data-shift="tarde">Tarde</button>
+                </div>
+              </div>
+              <div id="torreHourlyBars" class="torreHourlyBars"></div>
+            </div>
+          </div>
+
+          <!-- Balanço Interno em Cupom (Legado & Testes) -->
+          <details class="torreCupomDetails" id="torreCupomDetails">
+            <summary class="torreCupomSummary">
+              <span>🧾 Ver Balanço Interno e Metas do Dia (Formato Cupom)</span>
+            </summary>
+            <div class="gestaoBoard" style="margin-top: 14px;">
+              <div class="gestaoMain">
+                <article class="cupomCard" id="gestaoCupom" aria-label="Balanço de hoje">
+                  <div class="cupomHead">
+                    <span class="cupomStore">Nexcafé · Speed Financeira</span>
+                    <span class="cupomStamp" id="gestaoCupomStamp">—</span>
+                  </div>
+                  <div class="cupomTear"></div>
+                  <dl class="cupomLines" id="gestaoCupomLines"></dl>
+                  <div class="cupomTear"></div>
+                  <div class="cupomPunch" id="gestaoCupomPunch">—</div>
+                  <p class="cupomFoot">Balanço interno da loja · não é documento fiscal</p>
+                </article>
+                <div class="gestaoBills">
+                  <div class="gestaoCardHead">
+                    <h3>Contas chegando</h3>
+                    <button type="button" class="secondaryBtn" data-view-go="expenses">Ver despesas</button>
+                  </div>
+                  <ul class="gestaoBillsList" id="gestaoBillsList"></ul>
+                </div>
+              </div>
+              <div class="gestaoSide">
+                <article class="gestaoGoalCard">
+                  <div class="gestaoGoalTop"><span>Meta do dia</span><strong id="gestaoDayTarget">—</strong></div>
+                  <div class="gestaoGoalBar"><div id="gestaoDayBar"></div></div>
+                  <div class="gestaoGoalMeta"><span id="gestaoDayActual">—</span><span id="gestaoDayPct">—</span></div>
+                </article>
+                <article class="gestaoGoalCard month">
+                  <div class="gestaoGoalTop"><span>Meta do mês</span><strong id="gestaoMonthTarget">—</strong></div>
+                  <div class="gestaoGoalBar"><div id="gestaoMonthBar" class="month"></div></div>
+                  <div class="gestaoGoalMeta"><span id="gestaoMonthActual">—</span><span id="gestaoMonthPct">—</span></div>
+                </article>
+                <article class="gestaoAlerts" id="gestaoAlerts" hidden></article>
+                <nav class="gestaoShortcuts" aria-label="Atalhos da gestão">
+                  <span class="gestaoShortcutsLabel">Ir para</span>
+                  <button type="button" data-view-go="reports">Relatórios</button>
+                  <button type="button" data-view-go="expenses">Despesas</button>
+                  <button type="button" data-view-go="plan">Plano de ação</button>
+                  <button type="button" data-view-go="leads">Financeira</button>
+                  <button type="button" data-view-go="products">Catálogo</button>
+                  <button type="button" data-view-go="marketing">Marketing</button>
+                </nav>
+              </div>
+            </div>
+          </details>
 
         </section>
 
         <section id="view-reports" class="view" hidden>
 
+          <!-- Sub-abas da Gestão Financeira (Padrão Studio PDV) -->
+          <div class="gestaoFinHeaderBar">
+            <div class="gestaoFinHeaderTitle">
+              <h2>Gestão Financeira</h2>
+              <span class="muted">Relatórios gerenciais, Curva ABC e auditoria de impressão</span>
+            </div>
+
+            <div class="gestaoFinSubTabs" role="tablist">
+              <button type="button" class="gestaoFinTabBtn active" data-fin-tab="relatorios">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><polyline points="10 9 9 9 8 9"/></svg>
+                <span>Relatórios &amp; Auditoria Gráfica</span>
+              </button>
+              <button type="button" class="gestaoFinTabBtn" data-fin-tab="despesas" data-view-go="expenses">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 2h16v20l-3-2-3 2-2-2-2 2-3-2-3 2z"/><line x1="8" y1="7" x2="16" y2="7"/><line x1="8" y1="11" x2="16" y2="11"/><line x1="8" y1="15" x2="12" y2="15"/></svg>
+                <span>Despesas &amp; Boletos <strong class="badgeCount" id="finBillsBadge">0</strong></span>
+              </button>
+              <button type="button" class="gestaoFinTabBtn" data-fin-tab="plano" data-view-go="plan">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 22V4"/><path d="M4 4h12l-2 4 2 4H4"/></svg>
+                <span>Plano de Ação <strong class="badgeCount" id="finPlanBadge">2</strong></span>
+              </button>
+            </div>
+          </div>
+
           <div class="sectionHead reportHeader">
 
             <div>
 
-              <h2>Relatórios da loja</h2>
-
-              <p id="reportRangeLabel">Números reais das vendas, despesas, caixa e estoque</p>
+              <p id="reportRangeLabel" style="margin:0; font-size:12.5px; color:var(--text-muted);">Números reais das vendas, despesas, caixa e estoque</p>
 
             </div>
 
@@ -1623,15 +1809,9 @@
 
                 <button type="button" class="reportPeriodBtn" data-period="7d">7 dias</button>
 
-                <button type="button" class="reportPeriodBtn" data-period="15d">15 dias</button>
-
                 <button type="button" class="reportPeriodBtn" data-period="30d">30 dias</button>
 
-                <button type="button" class="reportPeriodBtn" data-period="60d">60 dias</button>
-
-                <button type="button" class="reportPeriodBtn" data-period="90d">90 dias</button>
-
-                <button type="button" class="reportPeriodBtn active" data-period="month">Mês</button>
+                <button type="button" class="reportPeriodBtn active" data-period="month">Mês atual</button>
 
                 <button type="button" class="reportPeriodBtn" data-period="custom" id="rpPeriodCustomBtn">Personalizado</button>
 
@@ -1651,15 +1831,23 @@
 
               </div>
 
-              <input id="reportDate" type="date" title="Data de referência (o mês desta data)">
+              <input id="reportDate" type="date" title="Data de referência (o mês desta data)" hidden>
 
               <button type="button" id="financeSettingsButton" class="secondaryBtn">Metas e taxas</button>
 
               <button type="button" id="reportCopyWaBtn" class="secondaryBtn" title="Copiar resumo formatado para o WhatsApp">Copiar WhatsApp</button>
 
-              <button type="button" id="reportExportBtn" class="secondaryBtn">Exportar Excel</button>
+              <button type="button" id="reportVendasCsvBtn" class="secondaryBtn">Vendas CSV</button>
 
-              <button type="button" id="reportPrintBtn" class="primary">Imprimir A4</button>
+              <button type="button" id="reportDreCsvBtn" class="secondaryBtn">DRE CSV</button>
+
+              <button type="button" id="reportAbcCsvBtn" class="secondaryBtn">Curva ABC CSV</button>
+
+              <button type="button" id="reportExportBtn" class="secondaryBtn" hidden>Exportar Excel</button>
+
+              <button type="button" id="reportPdfBtn" class="compactBtn secondaryBtn goldBtn">Baixar PDF</button>
+
+              <button type="button" id="reportPrintBtn" class="primary">Imprimir A4 (F8)</button>
 
             </div>
 
@@ -2156,6 +2344,7 @@
           </div>
 
           <div id="leadKpis" class="metrics"></div>
+          <div id="leadDuvidas" class="spacedTop"></div>
           <div id="leadCities" class="spacedTop"></div>
 
           <div id="leadBoard" class="leadBoard"></div>
@@ -5852,11 +6041,16 @@
             <button type="button" data-mk="/marketing/speedgeo/dashboard.html">SpeedGeo (SEO local)</button>
             <a href="http://localhost:3000" target="_blank" rel="noopener" class="btn-localninja-link" style="text-decoration:none;display:inline-flex;align-items:center;gap:4px;padding:4px 9px;border-radius:6px;background:#1e293b;color:#fef08a;font-weight:700;font-size:0.75rem;border:1px solid #475569;" title="Abrir painel Local Ninja (Google Meu Negócio) em localhost:3000">Local Ninja (GMB) ↗</a>
 
+            <button type="button" data-mk="geotag" id="mkTabGeotag">SEO Imagem AI (Geotag)</button>
+
+            <button type="button" data-mk="reviews" id="mkTabReviews">Avaliações Google (IA)</button>
+
             <button type="button" data-mk="/marketing/arquivos/">Arquivos de pesquisa</button>
 
-            <a href="/marketing/" target="_blank" rel="noopener" id="marketingOpenTab">Abrir em nova aba</a>
-
-            <button type="button" id="marketingSync" title="Traz posts, SpeedGeo e pesquisas da pasta de marketing da Speed">Sincronizar</button>
+            <div class="marketingTabsActions" id="marketingTabsActions">
+              <button type="button" id="marketingSync" title="Traz posts, SpeedGeo e pesquisas da pasta de marketing da Speed">Sincronizar</button>
+              <a href="/marketing/" target="_blank" rel="noopener" id="marketingOpenTab">Abrir em nova aba ↗</a>
+            </div>
 
           </div>
 
@@ -5898,6 +6092,146 @@
 
             <div class="auxiliaryCard"><div class="sectionHead"><div><h2>Speed Financeira</h2><p>Contatos, contratos e comissão no período, por produto.</p></div></div><div id="mkFin"></div></div>
 
+            <div class="auxiliaryCard spacedTop">
+              <div class="sectionHead">
+                <div>
+                  <h2>Micro-Pesquisa: Por que os clientes imprimem menos?</h2>
+                  <p>Respostas rápidas de 1 clique registradas no fechamento de vendas.</p>
+                </div>
+                <button type="button" id="mkPesquisaRefreshBtn" class="subButton">Atualizar</button>
+              </div>
+              <div id="mkPesquisaStats" class="mkPesquisaStats">Carregando pesquisa...</div>
+            </div>
+
+          </div>
+
+          <!-- Painel 1: SEO Imagem AI & Geotagging EXIF/GPS -->
+          <div id="marketingGeotag" class="marketingGeotag" hidden>
+            <div class="sectionHead">
+              <div>
+                <h2>Injetor SEO Imagem AI & Geotagging GPS</h2>
+                <p>Injeta coordenadas geográficas oficiais da Speed (-21.5542, -45.4336), 900m de altitude e metadados EXIF/IPTC nas fotos antes de postar no Google Meu Negócio.</p>
+              </div>
+              <div class="geotagBadges">
+                <span class="badge geoBadge">📍 Rua Santa Cruz, 696 · Varginha/MG</span>
+                <span class="badge geoBadge">🌐 GPS: -21.554200, -45.433600 (900m)</span>
+              </div>
+            </div>
+
+            <div class="geotagLayout">
+              <div class="geotagFormCard auxiliaryCard">
+                <h3>1. Foto e Dados de Otimização</h3>
+                
+                <div class="geotagDropZone" id="geotagDropZone">
+                  <input type="file" id="geotagFileInput" accept="image/jpeg,image/png,image/webp" style="display:none">
+                  <div class="dropZoneContent" id="dropZonePrompt">
+                    <span class="dropIcon">📷</span>
+                    <strong>Arraste uma foto ou clique para escolher</strong>
+                    <span class="dropHelp">JPG, PNG ou WebP de até 15MB</span>
+                  </div>
+                  <div class="dropZonePreview" id="dropZonePreview" hidden>
+                    <img id="geotagSrcPreview" alt="Imagem selecionada">
+                    <div class="dropZoneFileMeta">
+                      <span id="geotagFileName">foto.jpg</span>
+                      <button type="button" id="geotagChangeFileBtn" class="smallBtn">Trocar foto</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="geotagFieldGroup">
+                  <label for="geotagPresetSelect">Preset de Serviço Speed</label>
+                  <select id="geotagPresetSelect">
+                    <option value="fachada">🏢 Fachada e Loja Física (Centro de Varginha)</option>
+                    <option value="impressao">🖨️ Impressão, Xerox & Gráfica Rápida</option>
+                    <option value="consignado">💰 Empréstimo Consignado INSS & CLT</option>
+                    <option value="digitais">📋 Serviços Digitais (GOV.br, MEI, INSS, CRLV)</option>
+                    <option value="foto3x4">📸 Foto 3x4 & Impressão Fotográfica</option>
+                    <option value="informatica">💻 Suporte de Informática & Lan House</option>
+                    <option value="personalizado">✏️ Personalizado</option>
+                  </select>
+                </div>
+
+                <div class="geotagFieldGroup">
+                  <label for="geotagTitleInput">Título / Descrição EXIF da Imagem</label>
+                  <input type="text" id="geotagTitleInput" placeholder="Ex.: Fachada Speed Financeira e Lan House Varginha MG">
+                </div>
+
+                <div class="geotagFieldGroup">
+                  <label for="geotagKeywordsInput">Palavras-chave SEO Local (separadas por vírgula)</label>
+                  <input type="text" id="geotagKeywordsInput" placeholder="Ex.: emprestimo consignado varginha, xerox centro varginha, lan house santa cruz">
+                </div>
+
+                <div class="geotagCoordsRow">
+                  <div>
+                    <label for="geotagLatInput">Latitude GPS</label>
+                    <input type="number" id="geotagLatInput" step="0.000001" value="-21.554200">
+                  </div>
+                  <div>
+                    <label for="geotagLonInput">Longitude GPS</label>
+                    <input type="number" id="geotagLonInput" step="0.000001" value="-45.433600">
+                  </div>
+                  <div>
+                    <label for="geotagAltInput">Altitude (m)</label>
+                    <input type="number" id="geotagAltInput" step="0.1" value="900.0">
+                  </div>
+                </div>
+
+                <button type="button" id="geotagProcessBtn" class="primary w-full" disabled>⚡ Injetar EXIF & Geotag GPS</button>
+              </div>
+
+              <div class="geotagOutputCard auxiliaryCard" id="geotagOutputCard">
+                <h3>2. Imagem Otimizada com EXIF & GPS</h3>
+                <div id="geotagEmptyState" class="emptyNotice">
+                  <p>Selecione uma imagem à esquerda e clique em <strong>Injetar EXIF & Geotag GPS</strong> para gerar a versão pronta para o Google Meu Negócio.</p>
+                </div>
+                <div id="geotagResultBox" hidden>
+                  <div class="geotagResultPreview">
+                    <img id="geotagResultImg" alt="Foto otimizada com Geotag">
+                  </div>
+                  <div class="geotagMetaInfo">
+                    <div class="metaRow"><span>Arquivo gerado:</span> <strong id="geotagOutName">-</strong></div>
+                    <div class="metaRow"><span>Coordenadas EXIF:</span> <strong id="geotagOutCoords">-</strong></div>
+                    <div class="metaRow"><span>Altitude EXIF:</span> <strong id="geotagOutAlt">-</strong></div>
+                    <div class="metaRow"><span>Autor / Empresa:</span> <strong>Speed Financeira & Lan House</strong></div>
+                    <div class="metaRow"><span>Palavras-chave:</span> <em id="geotagOutKeywords">-</em></div>
+                  </div>
+                  <div class="geotagActions">
+                    <a id="geotagDownloadLink" class="button primary" download="speed-geotagged.jpg">⬇️ Baixar Imagem Otimizada</a>
+                    <button type="button" id="geotagResetBtn" class="secondary">Otimizar Outra Imagem</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Painel 2: Gestão e Resposta Rápida de Avaliações com IA -->
+          <div id="marketingReviews" class="marketingReviews" hidden>
+            <div class="sectionHead">
+              <div>
+                <h2>Gestão e Resposta Rápida de Avaliações com IA</h2>
+                <p>Responda avaliações do Google Meu Negócio com IA personalizada da Speed (foco em 15 anos de credibilidade, SEO de Varginha e gentileza).</p>
+              </div>
+              <div class="reviewStatsBadges">
+                <span class="badge starBadge" id="reviewsRatingBadge">4.8 ⭐ Google (212 avaliações)</span>
+                <span class="badge pendingBadge" id="reviewsPendingBadge">0 pendentes</span>
+                <button type="button" id="reviewsRefreshBtn" class="smallBtn" title="Atualizar avaliações">🔄 Atualizar</button>
+              </div>
+            </div>
+
+            <div class="reviewsFiltersBar">
+              <div class="filtersGroup">
+                <button type="button" class="subTab active" id="filterReviewsAll" data-rf="all">Todas as avaliações</button>
+                <button type="button" class="subTab" id="filterReviewsPending" data-rf="pending">Aguardando resposta (<span id="pendingCountNum">0</span>)</button>
+                <button type="button" class="subTab" id="filterReviewsAnswered" data-rf="answered">Respondidas</button>
+              </div>
+              <div class="searchGroup">
+                <input type="text" id="reviewsSearchInput" placeholder="Filtrar por nome ou texto...">
+              </div>
+            </div>
+
+            <div id="reviewsListContainer" class="reviewsListContainer">
+              <!-- Preenchido dinamicamente via JS -->
+            </div>
           </div>
 
           <iframe id="marketingFrame" title="Speed Marketing" class="marketingFrame" hidden></iframe>
@@ -6694,9 +7028,25 @@
 
         <label>
 
-          <span>Impressão (R$)</span>
+          <span>Páginas</span>
 
-          <input id="printChargeAmount" inputmode="decimal" style="font-size:20px; padding:10px;">
+          <input id="printChargePages" type="number" min="1" max="9999" value="1" style="font-size:18px; padding:10px;">
+
+        </label>
+
+        <label>
+
+          <span>Preço por folha (R$)</span>
+
+          <input id="printChargeUnitPrice" inputmode="decimal" style="font-size:18px; padding:10px;">
+
+        </label>
+
+        <label>
+
+          <span>Total impressão (R$)</span>
+
+          <input id="printChargeAmount" inputmode="decimal" style="font-size:20px; padding:10px; font-weight:700;">
 
         </label>
 
@@ -6731,6 +7081,20 @@
           <select id="printChargeMachine"></select>
 
         </label>
+
+      </div>
+
+      <div class="printChargePresets" id="printChargePresets">
+
+        <span class="printChargePresetsLabel">Preço por folha rápido:</span>
+
+        <button type="button" class="printPresetBtn" data-unit-preset="1.00">R$ 1,00</button>
+
+        <button type="button" class="printPresetBtn" data-unit-preset="0.70">R$ 0,70</button>
+
+        <button type="button" class="printPresetBtn" data-unit-preset="0.50">R$ 0,50</button>
+
+        <button type="button" class="printPresetBtn" data-unit-preset="0.40">R$ 0,40</button>
 
       </div>
 
@@ -6788,7 +7152,50 @@
 
   <div id="toast" role="status" class="toast" hidden></div>
 
-  <script src="/app.js"></script>
+  <!-- Widget Micro-Pesquisa de Impressao (1 clique no fechamento da venda) -->
+  <div id="microPesquisaWidget" class="microPesquisaWidget" hidden>
+    <div class="mpCard">
+      <div class="mpHeader">
+        <span class="mpBadge">📋 Micro-Pesquisa · 1 Clique</span>
+        <button type="button" id="mpCloseBtn" class="mpCloseBtn" title="Pular / Fechar (Esc)">&#215;</button>
+      </div>
+      <div class="mpQuestion">O cliente imprimiu menos ou não imprimiu?</div>
+      <div class="mpPrompt">Motivo observado / perguntado ao cliente:</div>
+      <div class="mpOptions" id="mpOptions">
+        <button type="button" class="mpBtn" data-motivo="celular_pdf" title="Cliente usa o arquivo no celular ou enviou para WhatsApp/e-mail">
+          <span class="mpBtnIcon">📱</span>
+          <span class="mpBtnTitle">Usa no Celular</span>
+          <span class="mpBtnSub">PDF / WhatsApp</span>
+        </button>
+        <button type="button" class="mpBtn" data-motivo="gov_pix" title="Documento já é aceito direto pelo aplicativo oficial ou Gov.br">
+          <span class="mpBtnIcon">🏛️</span>
+          <span class="mpBtnTitle">Virou Digital</span>
+          <span class="mpBtnSub">Gov.br / Pix / App</span>
+        </button>
+        <button type="button" class="mpBtn" data-motivo="casa_trabalho" title="Cliente tem impressora em casa ou imprime na firma">
+          <span class="mpBtnIcon">🖨️</span>
+          <span class="mpBtnTitle">Imprime Fora</span>
+          <span class="mpBtnSub">Casa ou Trabalho</span>
+        </button>
+        <button type="button" class="mpBtn" data-motivo="nao_precisa" title="Apenas consulta ou serviço que não exigiu papel">
+          <span class="mpBtnIcon">❌</span>
+          <span class="mpBtnTitle">Não Precisava</span>
+          <span class="mpBtnSub">Sem cópia física</span>
+        </button>
+        <button type="button" class="mpBtn" data-motivo="preco" title="Cliente achou o valor da cópia ou impressão caro">
+          <span class="mpBtnIcon">💰</span>
+          <span class="mpBtnTitle">Preço / Caro</span>
+          <span class="mpBtnSub">Reclamou do valor</span>
+        </button>
+      </div>
+      <div class="mpProgressTrack">
+        <div id="mpProgressBar" class="mpProgressBar"></div>
+      </div>
+      <div id="mpSuccessMsg" class="mpSuccessMsg" hidden>✓ Registrado com sucesso!</div>
+    </div>
+  </div>
+
+  <script src="/app.js?v=20261119m"></script>
   <script>
     (function initSidebarMode() {
       const sidebar = document.querySelector('.sidebar');

@@ -16,8 +16,10 @@ import sys
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, ExifTags, ImageFile
 from pypdf import PdfReader, PdfWriter, Transformation
+
+ImageFile.LOAD_TRUNCATED_IMAGES = True
 
 
 def respond(payload):
@@ -109,6 +111,76 @@ def rotate_image(img_path, degrees=90):
         respond({"ok": False, "error": f"Erro ao girar imagem: {e}"})
 
 
+def deg_to_dms(val):
+    val = abs(float(val))
+    d = int(val)
+    m_float = (val - d) * 60
+    m = int(m_float)
+    s = round((m_float - m) * 60, 2)
+    return (float(d), float(m), float(s))
+
+
+def geotag_image(in_path, out_path, title="", keywords="", lat=-21.5542, lon=-45.4336, alt=900.0):
+    if not os.path.exists(in_path):
+        respond({"ok": False, "error": f"Arquivo nao encontrado: {in_path}"})
+    try:
+        with Image.open(in_path) as img:
+            # Converte para RGB caso seja RGBA ou Paleta
+            if img.mode in ("RGBA", "P"):
+                bg = Image.new("RGB", img.size, (255, 255, 255))
+                if img.mode == "RGBA":
+                    bg.paste(img, mask=img.split()[3])
+                else:
+                    bg.paste(img)
+                work_img = bg
+            elif img.mode != "RGB":
+                work_img = img.convert("RGB")
+            else:
+                work_img = img.copy()
+
+            exif = work_img.getexif()
+
+            title_str = title or "Speed Financeira & Lan House - Varginha MG"
+            desc_str = f"{title_str} | Rua Santa Cruz, 696, Centro, Varginha/MG. WhatsApp: (35) 3067-5017"
+            kw_str = keywords or "xerox varginha, impressao varginha, speed financeira, lan house centro varginha, foto 3x4, consignado inss"
+
+            # Metadados principais EXIF / IPTC / Windows
+            exif[0x010E] = desc_str                          # ImageDescription
+            exif[0x013B] = "Speed Financeira & Lan House"    # Artist
+            exif[0x0131] = "Speed Marketing SEO Engine"      # Software
+            exif[0x8298] = "Speed Financeira - Rua Santa Cruz 696 Varginha MG"  # Copyright
+            exif[0x9C9B] = title_str.encode("utf-16le")      # XPTitle
+            exif[0x9C9C] = desc_str.encode("utf-16le")       # XPComment
+            exif[0x9C9E] = kw_str.encode("utf-16le")         # XPKeywords
+
+            # Geotagging GPS Varginha
+            gps_ifd = exif.get_ifd(ExifTags.IFD.GPSInfo)
+            gps_ifd[1] = "S" if float(lat) < 0 else "N"
+            gps_ifd[2] = deg_to_dms(lat)
+            gps_ifd[3] = "W" if float(lon) < 0 else "E"
+            gps_ifd[4] = deg_to_dms(lon)
+            gps_ifd[6] = float(alt)
+
+            os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+            work_img.save(out_path, format="JPEG", quality=95, exif=exif)
+
+            respond({
+                "ok": True,
+                "outPath": out_path,
+                "lat": float(lat),
+                "lon": float(lon),
+                "alt": float(alt),
+                "title": title_str,
+                "keywords": kw_str,
+                "address": "Rua Santa Cruz, 696, Centro, Varginha/MG",
+                "phone": "(35) 3067-5017"
+            })
+    except SystemExit:
+        raise
+    except Exception as e:
+        respond({"ok": False, "error": f"Erro ao aplicar Geotag na imagem: {e}"})
+
+
 def compose_nup(src_pdf, out_pdf, per_sheet=2):
     # 2 paginas por folha A4 paisagem: 28 paginas viram 14 folhas, cobradas como 14.
     if int(per_sheet) != 2:
@@ -174,6 +246,18 @@ def main():
             respond({"ok": False, "error": "Uso: pdf-tools.py nup <entrada_pdf> <saida_pdf> [por_folha]"})
         per_sheet = int(sys.argv[4]) if len(sys.argv) > 4 else 2
         compose_nup(sys.argv[2], sys.argv[3], per_sheet)
+
+    elif command == "geotag":
+        if len(sys.argv) < 4:
+            respond({"ok": False, "error": "Uso: pdf-tools.py geotag <entrada> <saida> [titulo] [palavras_chave] [lat] [lon] [alt]"})
+        in_path = sys.argv[2]
+        out_path = sys.argv[3]
+        title = sys.argv[4] if len(sys.argv) > 4 else ""
+        keywords = sys.argv[5] if len(sys.argv) > 5 else ""
+        lat = float(sys.argv[6]) if len(sys.argv) > 6 else -21.5542
+        lon = float(sys.argv[7]) if len(sys.argv) > 7 else -45.4336
+        alt = float(sys.argv[8]) if len(sys.argv) > 8 else 900.0
+        geotag_image(in_path, out_path, title, keywords, lat, lon, alt)
 
     elif command in ("repair", "unlock"):
         if len(sys.argv) < 4:

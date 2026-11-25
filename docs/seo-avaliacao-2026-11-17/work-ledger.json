@@ -46,6 +46,42 @@
       "owner": "Roteador seo",
       "outcome": "50 termos medidos; CLT 350/mes, genericos ~2.500/mes, temas dos guias no piso",
       "sha256": "a4e2355113ecab25c81eda35f7b8431d0e1a287833c23e3e28f4dc248487b369"
+    },
+    {
+      "id": "tng-produto",
+      "path": "tng-analise-produto.md",
+      "title": "TNG Pesquisa: analise de produto",
+      "status": "completed",
+      "owner": "Roteador seo",
+      "outcome": "13 pontos fortes, 6 fracos e o que levar para a Speed",
+      "sha256": "e872d1847c0a32a23da322183823e1dfb5b5129ffacde24bcb8d6f71f20989b8"
+    },
+    {
+      "id": "tng-speed",
+      "path": "tng-speed-resultados.md",
+      "title": "TNG aplicado a Speed",
+      "status": "completed",
+      "owner": "Roteador seo",
+      "outcome": "Estudo, prospeccao e 6 links de WhatsApp criados; estrategia falhou no TNG",
+      "sha256": "dec076c5d3e959026ae3ad7aa4b12525eacfb45b5bcf7b1b5b4209c3756c8fc4"
+    },
+    {
+      "id": "tng-inteligencia",
+      "path": "tng-inteligencia-estrategia.md",
+      "title": "TNG: inteligencia e estrategia",
+      "status": "completed",
+      "owner": "Roteador seo",
+      "outcome": "7 motores, formulas de potencial e conversao, modelo de negocio",
+      "sha256": "d2c9e74e84c4a2a204f81cc688fba21fc5237dda1077b5a730f741282d53e06c"
+    },
+    {
+      "id": "enwp-seo-ninja",
+      "path": "enwp-seo-ninja-estudo.md",
+      "title": "ENWP SEO Ninja: estudo",
+      "status": "completed",
+      "owner": "Roteador seo",
+      "outcome": "Servico, entrega pelas 7 telas, o que agregar e comprar x construir",
+      "sha256": "a2fcb142872eb822e2229c557a94e5ca1f8f670ce5414beb5feb63e4c74bd872"
     }
   ]
 }

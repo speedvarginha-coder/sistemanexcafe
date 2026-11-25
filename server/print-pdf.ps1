@@ -1,5 +1,5 @@
-param(
-    [ValidateSet("List", "Print", "Barcode", "Info", "Inbox", "PageImage")]
+﻿param(
+    [ValidateSet("List", "Print", "Barcode", "Info", "Inbox", "PageImage", "Preview")]
     [string]$Action = "List",
     [string]$Path,
     # Pasta consultada pelo Action Inbox (arquivos recebidos do WhatsApp/pendrive).
@@ -101,13 +101,24 @@ function Test-BitmapHasColor {
     } finally { $small.Dispose() }
 }
 
+# Tamanho da 1a folha em mm (Size do Windows.Data.Pdf vem em DIP, 1/96 de polegada).
+# O servidor usa para separar folha de documento (A4, oficio) de logo, arte e foto.
+function Set-FirstPageSizeMm {
+    param($Info, [object]$Document)
+    try {
+        $size = $Document.GetPage(0).Size
+        $Info.widthMm = [Math]::Round($size.Width * 25.4 / 96, 1)
+        $Info.heightMm = [Math]::Round($size.Height * 25.4 / 96, 1)
+    } catch { }
+}
+
 # Dados de um arquivo recebido, sem renderizar: paginas, se e PDF de verdade e se tem senha.
 # Arquivo baixado da internet com nome .pdf mas conteudo HTML (boleto que exige login) e recusado aqui.
 function Get-PdfInfo {
     param([string]$Path)
     $file = Get-Item -LiteralPath $Path
     $ext = $file.Extension.ToLowerInvariant()
-    $info = [ordered]@{ pages = 1; kind = "image"; valid = $true; problem = $null; encrypted = $false }
+    $info = [ordered]@{ pages = 1; kind = "image"; valid = $true; problem = $null; encrypted = $false; widthMm = $null; heightMm = $null }
     if ($ext -ne ".pdf") { return [pscustomobject]$info }
 
     $info.kind = "pdf"
@@ -126,6 +137,7 @@ function Get-PdfInfo {
         $document = Open-PdfDocument -Path $file.FullName
         $info.pages = [int]$document.PageCount
         if ($info.pages -lt 1) { throw "O documento nao contem paginas." }
+        Set-FirstPageSizeMm -Info $info -Document $document
     } catch {
         # O leitor do Windows nao abriu: ou o PDF tem senha, ou tem defeito que o pypdf conserta.
         $repaired = Get-CachedPdfPath -File $file -Suffix ".reparado"
@@ -135,6 +147,7 @@ function Get-PdfInfo {
                 $document = Open-PdfDocument -Path $repaired
                 $info.pages = [int]$document.PageCount
                 if ($info.pages -lt 1) { throw "vazio" }
+                Set-FirstPageSizeMm -Info $info -Document $document
             } catch {
                 $info.valid = $false; $info.pages = 0; $info.problem = "O PDF esta corrompido e nao abre nem depois de consertado."
             }
@@ -195,11 +208,21 @@ function Ensure-PrintablePdf {
 # Arquivo Office do cliente (Word/Excel/PowerPoint): vira PDF uma unica vez e o resultado
 # fica em cache local. Da fila de impressao para frente e tratado como PDF qualquer.
 $OFFICE_EXTS = @(".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx")
+$OFFICE_RETRY_TICKS = [TimeSpan]::FromMinutes(5).Ticks
 
 function Get-OfficePdfPath {
     param([System.IO.FileInfo]$File)
     $outDir = Join-Path $env:LOCALAPPDATA "Nexcafe\inbox-convertidos"
     return (Join-Path $outDir ("$([System.IO.Path]::GetFileNameWithoutExtension($File.Name)).$($File.Length).$($File.LastWriteTimeUtc.Ticks).pdf"))
+}
+
+$script:WordApp = $null
+$script:KeepWord = $false
+function Close-WordApp {
+    if (-not $script:WordApp) { return }
+    try { $script:WordApp.Quit() } catch { }
+    [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($script:WordApp)
+    $script:WordApp = $null
 }
 
 # Converte com macros desativadas (AutomationSecurity = 3, ForceDisable) e em modo somente leitura.
@@ -210,14 +233,17 @@ function Convert-OfficeToPdf {
     $tmp = "$Out.$PID.pdf"
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Out) | Out-Null
     if (".doc", ".docx" -contains $ext) {
-        $app = New-Object -ComObject Word.Application
+        # Na leitura da pasta (Inbox) o Word fica aberto entre um arquivo e outro: abrir custa ~3 s cada vez.
+        if (-not $script:WordApp) {
+            $script:WordApp = New-Object -ComObject Word.Application
+            $script:WordApp.AutomationSecurity = 3
+            $script:WordApp.Visible = $false
+            $script:WordApp.DisplayAlerts = 0
+        }
         try {
-            $app.AutomationSecurity = 3
-            $app.Visible = $false
-            $app.DisplayAlerts = 0
-            $doc = $app.Documents.Open($Path, $false, $true)
+            $doc = $script:WordApp.Documents.Open($Path, $false, $true)
             try { $doc.ExportAsFixedFormat($tmp, 17) } finally { $doc.Close($false) }
-        } finally { $app.Quit(); [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($app) }
+        } finally { if (-not $script:KeepWord) { Close-WordApp } }
     } elseif (".xls", ".xlsx" -contains $ext) {
         $app = New-Object -ComObject Excel.Application
         try {
@@ -286,14 +312,19 @@ function Get-InboxInfo {
         if ($allowed -notcontains $ext) { continue }
         $key = "$($f.FullName)|$($f.Length)|$($f.LastWriteTimeUtc.Ticks)"
         $used[$key] = $true
-        if ($cache.ContainsKey($key)) {
-            $info = $cache[$key]
+        $cached = $cache[$key]
+        # Falha de conversao Office fica guardada por 5 min: antes ela voltava a abrir o Word a cada leitura
+        # (a impressao automatica le a pasta a cada 3 s) enquanto o .doc com senha ou corrompido estivesse na pasta.
+        $retry = $cached -and $cached.kind -eq "office" -and -not $cached.valid -and
+            ([DateTime]::UtcNow.Ticks - [long]$cached.failedAt) -ge $OFFICE_RETRY_TICKS
+        if ($cached -and -not $retry) {
+            $info = $cached
         } else {
             try { $info = if ($OFFICE_EXTS -contains $ext) { Get-OfficeInfo -Path $f.FullName } else { Get-PdfInfo -Path $f.FullName } } catch {
                 $info = [pscustomobject]@{ pages = 0; kind = $ext.TrimStart('.'); valid = $false; problem = $_.Exception.Message }
             }
-            # Falha de conversao Office nao fica em cache: a proxima leitura tenta de novo.
-            if ($info.valid -or $info.kind -ne "office") { $cache[$key] = $info }
+            if ($info.kind -eq "office" -and -not $info.valid) { $info | Add-Member -NotePropertyName failedAt -NotePropertyValue ([DateTime]::UtcNow.Ticks) -Force }
+            $cache[$key] = $info
         }
         $list.Add([pscustomobject]@{
             name       = $f.Name
@@ -305,6 +336,8 @@ function Get-InboxInfo {
             valid      = $info.valid
             encrypted  = [bool]$info.encrypted
             problem    = $info.problem
+            widthMm    = $info.widthMm
+            heightMm   = $info.heightMm
         })
     }
     # Guarda so as entradas dos arquivos que ainda estao na pasta.
@@ -385,8 +418,19 @@ function Send-PdfToPrinter {
     $settings.PrinterName = $Printer
     if (-not $settings.IsValid) { throw "Impressora indisponivel no caixa: $Printer" }
 
-    # Frente e verso: so quando o atendente pede; se a impressora nao tiver duplex, imprime normal.
-    if ($Duplex -and $settings.CanDuplex) { $settings.Duplex = [System.Drawing.Printing.Duplex]::Vertical }
+    $isLandscapeDoc = $false
+    try {
+        $firstP = $document.GetPage($indexes[0])
+        $isLandscapeDoc = ($firstP.Size.Width -gt $firstP.Size.Height)
+        $firstP.Dispose()
+    } catch { }
+
+    # Frente e verso inteligente:
+    # - Em pé (Portrait): Duplex.Vertical (vira na borda longa, estilo livro tradicional).
+    # - Deitado (Landscape): Duplex.Horizontal (vira na borda curta, evitando que o verso saia de cabeça para baixo).
+    if ($Duplex -and $settings.CanDuplex) {
+        $settings.Duplex = if ($isLandscapeDoc) { [System.Drawing.Printing.Duplex]::Horizontal } else { [System.Drawing.Printing.Duplex]::Vertical }
+    }
 
     # Solicita resolucao High ou especificada ao driver da impressora
     if ($Quality -eq "High" -or $Color) {
@@ -411,14 +455,21 @@ function Send-PdfToPrinter {
         $print.PrintController = New-Object System.Drawing.Printing.StandardPrintController
         $print.DocumentName = "Nexcafe:$([guid]::NewGuid().ToString('N'))"
         $print.DefaultPageSettings.Color = $Color
-        if ($Duplex -and $settings.CanDuplex) { $print.DefaultPageSettings.Duplex = [System.Drawing.Printing.Duplex]::Vertical }
         $print.DefaultPageSettings.Margins = New-Object System.Drawing.Printing.Margins($Margin, $Margin, $Margin, $Margin)
         $script:PdfIndex = 0
         $script:HasColor = $false
         $print.add_QueryPageSettings({ param($sender, $eventArgs)
             $page = $document.GetPage($indexes[$script:PdfIndex])
-            try { $eventArgs.PageSettings.Landscape = ($page.Size.Width -gt $page.Size.Height) }
-            finally { $page.Dispose() }
+            $pageIsLandscape = $false
+            try {
+                $pageIsLandscape = ($page.Size.Width -gt $page.Size.Height)
+                $eventArgs.PageSettings.Landscape = $pageIsLandscape
+            } finally { $page.Dispose() }
+            if ($Duplex -and $settings.CanDuplex) {
+                try {
+                    $eventArgs.PageSettings.PrinterSettings.Duplex = if ($pageIsLandscape) { [System.Drawing.Printing.Duplex]::Horizontal } else { [System.Drawing.Printing.Duplex]::Vertical }
+                } catch { }
+            }
             $eventArgs.PageSettings.Color = $Color
             if ($Quality -eq "High" -or $Color) {
                 foreach ($res in $settings.PrinterResolutions) {
@@ -549,8 +600,39 @@ try {
                 Write-Output (ConvertTo-Json -InputObject @{ ok = $true; page = $index + 1; total = $total; image = [Convert]::ToBase64String($ms.ToArray()) } -Compress)
             } finally { $bitmap.Dispose(); $ms.Dispose() }
         } catch { throw }
+    } elseif ($Action -eq "Preview") {
+        # Cartao de conferencia num processo so: abre o PDF uma vez, procura o codigo de barras e gera a
+        # miniatura de cada folha. Antes eram 2 + 1 por pagina chamadas ao PowerShell (20 s ou mais).
+        if (-not (Test-Path -LiteralPath $Path)) { throw "Arquivo nao encontrado." }
+        $printable = Ensure-PrintablePdf -Path ([System.IO.Path]::GetFullPath($Path)) -Password $Password
+        $document = Open-PdfDocument -Path $printable
+        $total = [int]$document.PageCount
+        $found = @(); $images = @()
+        # 1 pagina nao tem o que escolher; acima de 10 a conferencia fica lenta (trabalho escolar).
+        if ($total -ge 2 -and $total -le 10) {
+            Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition $BarcodeSource
+            $jpeg = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq "image/jpeg" }
+            $qp = New-Object System.Drawing.Imaging.EncoderParameters(1)
+            $qp.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter([System.Drawing.Imaging.Encoder]::Quality, [long]70)
+            for ($i = 0; $i -lt $total; $i++) {
+                # Codigo de barras precisa da folha em 144 DPI; a miniatura da tela basta com 900 px de largura.
+                $bitmap = Get-PdfPageImage -Document $document -Index $i -Scale 2.0
+                $ms = New-Object System.IO.MemoryStream
+                $thumb = $null
+                try {
+                    if ([NexBarcode]::Has($bitmap, 80, 25)) { $found += ($i + 1) }
+                    $w = [Math]::Min(900, $bitmap.Width)
+                    $thumb = New-Object System.Drawing.Bitmap($bitmap, $w, [int]($bitmap.Height * $w / $bitmap.Width))
+                    $thumb.Save($ms, $jpeg, $qp)
+                    $images += "{`"page`":$($i + 1),`"image`":`"$([Convert]::ToBase64String($ms.ToArray()))`"}"
+                } finally { $bitmap.Dispose(); $ms.Dispose(); if ($thumb) { $thumb.Dispose() } }
+            }
+        }
+        # JSON montado a mao: ConvertTo-Json do PowerShell 5 leva segundos com textos base64 grandes.
+        Write-Output "{`"ok`":true,`"total`":$total,`"barcode`":[$($found -join ',')],`"images`":[$($images -join ',')]}"
     } elseif ($Action -eq "Inbox") {
-        $files = Get-InboxInfo -Folder ([System.IO.Path]::GetFullPath($Folder))
+        $script:KeepWord = $true
+        try { $files = Get-InboxInfo -Folder ([System.IO.Path]::GetFullPath($Folder)) } finally { $script:KeepWord = $false; Close-WordApp }
         Write-Output (ConvertTo-Json -InputObject @{ ok = $true; files = @($files) } -Compress -Depth 4)
     } else {
         if (-not (Test-Path -LiteralPath $Path)) { throw "Arquivo de impressao nao encontrado." }

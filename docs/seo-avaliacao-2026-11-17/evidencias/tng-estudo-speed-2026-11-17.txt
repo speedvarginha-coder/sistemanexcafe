@@ -43,3 +43,11 @@ desconto na folha de pagamento | — | 10
 VOLUME TRAVADO PELO GOOGLE (53, ex.): speed financeira varginha; empréstimo consignado varginha; consignado clt varginha; empréstimo inss varginha; consignado urgente; consignado com aprovação rápida; consignado taxa baixa; comparar propostas consignado; quanto custa empréstimo consignado; posso refinanciar meu consignado; trocar banco empréstimo consignado; posso antecipar fgts; posso fazer empréstimo com carro; clt posso fazer empréstimo; consignado atendimento whatsapp; consignado atende sábado; solicitar orçamento consignado; crédito em folha ...
 
 TEMAS PARA CONTEÚDO (13 com busca, todos 10/mês): o que é empréstimo consignado; como funciona empréstimo consignado clt; taxa de juros consignado; portabilidade de empréstimo consignado; refinanciamento de empréstimo consignado; saque aniversário fgts como funciona; antecipação saque aniversário fgts; empréstimo consignado bpc loas; cartão consignado inss; financiamento de veículos como funciona; empréstimo consignado servidor público; simulador empréstimo consignado; desconto em folha consignado
+
+==== PRIMEIRA EXECUÇÃO (20:17) - mesma entrada, resultado diferente ====
+114 termos consultados, 4 do cache, 95 candidatas da IA, 55 travados pelo Google.
+Diferenças relevantes: "empréstimo para clt" 260 (o Google agrupa com "empréstimo clt"); "empréstimo consignado inss" 10 (CPC R$ 8,80);
+"financiamento veículos" 10 x "financiamento de veículos" 70 na segunda execução (a forma exata muda o número);
+"empréstimo com garantia de veículo" 50 e "de imóvel" 20 aqui foram classificados como CONTEÚDO, na segunda como CONTRATAR.
+Termos com cidade vizinha também travados: "empréstimo consignado três corações", "consignado alfenas".
+Temas para conteúdo (10): garantia de veículo 50; garantia de imóvel 20; o que é empréstimo consignado; como funciona consignado clt; quanto posso pegar de consignado; refinanciamento de consignado; antecipação do saque-aniversário fgts; consignado bpc loas; empréstimo para aposentado inss; empréstimo para pensionista inss (10 cada).

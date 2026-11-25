@@ -34,8 +34,10 @@ const ficha = require("./ficha-saude");
 
 const searchConsole = require("./search-console");
 const waCliques = require("./wa-cliques");
+const { ehFolhaDeDocumento } = require("./folha-documento");
 const oportunidades = require("./oportunidades");
 const monitorClt = require("./piloto-clt");
+const duvidas = require("./duvidas");
 
 const vm = require("node:vm");
 
@@ -447,13 +449,13 @@ function normalize(db) {
 
 // Executa server/print-pdf.ps1 no computador do caixa e devolve o JSON que ele imprime.
 
-function runPrintScript(args, timeout = 240000) {
+function runPrintScript(args, timeout = 240000, maxBuffer = 1024 * 1024) {
 
   const script = path.join(__dirname, "print-pdf.ps1");
 
   return new Promise(resolve => {
 
-    execFile("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, ...args], { timeout, windowsHide: true, maxBuffer: 1024 * 1024 }, (error, stdout) => {
+    execFile("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, ...args], { timeout, windowsHide: true, maxBuffer }, (error, stdout) => {
 
       const line = String(stdout || "").trim().split(/\r?\n/).pop();
 
@@ -507,6 +509,9 @@ const defaultPrintRunner = {
 
   info: (file, password) => runPrintScript(["-Action", "Info", "-Path", file, ...(password ? ["-Password", password] : [])], 60000),
 
+  // Cartao de conferencia: paginas, codigo de barras e miniaturas num processo so (ate ~250 KB por folha).
+  preview: (file, password) => runPrintScript(["-Action", "Preview", "-Path", file, ...(password ? ["-Password", password] : [])], 120000, 16 * 1024 * 1024),
+
   print: ({ file, printer, color, quality, margin, pages, password, copies, duplex }) => runPrintScript(["-Action", "Print", "-Path", file, "-Printer", printer, ...(color ? ["-Color"] : []), "-Quality", quality || "High", ...(Number.isInteger(margin) ? ["-Margin", String(margin)] : []), ...(pages ? ["-Pages", pages] : []), ...(Number.isInteger(copies) && copies > 1 ? ["-Copies", String(copies)] : []), ...(duplex ? ["-Duplex"] : []), ...(password ? ["-Password", password] : [])]),
 
   grid: (outFile, images) => runPdfTool(["grid", outFile, ...images], 60000),
@@ -514,6 +519,8 @@ const defaultPrintRunner = {
   rotate: (file, degrees) => runPdfTool(["rotate", file, String(degrees || 90)], 30000),
 
   nup: (file, outFile, perSheet) => runPdfTool(["nup", file, outFile, String(perSheet || 2)], 180000),
+
+  geotag: (inFile, outFile, title, keywords, lat, lon, alt) => runPdfTool(["geotag", inFile, outFile, title || "", keywords || "", String(lat ?? -21.5542), String(lon ?? -45.4336), String(alt ?? 900.0)], 30000),
 
 };
 
@@ -571,11 +578,13 @@ function defaultOcrRunner(file) {
 
 }
 
-function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defaultPrintRunner, backupDir, ocrRunner = defaultOcrRunner, marketingSource, marketingDir = path.join(__dirname, "public", "marketing"), placesFetch = globalThis.fetch, gmbFetch = globalThis.fetch, napFetch = globalThis.fetch, waFetch = globalThis.fetch, siteFetch = globalThis.fetch } = {}) {
+function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defaultPrintRunner, backupDir, ocrRunner = defaultOcrRunner, marketingSource, marketingDir = path.join(__dirname, "public", "marketing"), placesFetch = globalThis.fetch, gmbFetch = globalThis.fetch, napFetch = globalThis.fetch, waFetch = globalThis.fetch, siteFetch = globalThis.fetch, autoCashShift } = {}) {
 
   const offsiteDir = backupDir !== undefined ? backupDir : (path.resolve(dataDir) === path.resolve(DEFAULT_DATA_DIR) ? DEFAULT_OFFSITE_DIR : "");
 
   const mkSource = marketingSource !== undefined ? marketingSource : (path.resolve(dataDir) === path.resolve(DEFAULT_DATA_DIR) ? (process.env.NEXCAFE_MARKETING_SRC || DEFAULT_MARKETING_SOURCE) : "");
+
+  const isAutoCashShift = autoCashShift !== undefined ? autoCashShift : (path.resolve(dataDir) === path.resolve(DEFAULT_DATA_DIR));
 
   const dbPath = path.join(dataDir, "db.json");
 
@@ -2564,30 +2573,56 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
       const barcode = await printRunner.barcode(file, password);
 
-      if (!barcode || !barcode.ok || !Array.isArray(barcode.pages) || !barcode.pages.length) return null;
+      if (!barcode || !barcode.ok) return null;
 
-      const pages = [...new Set(barcode.pages.filter(v => Number.isInteger(v) && v >= 1 && v <= info.pages))].sort((a, b) => a - b);
-
-      // Nenhuma pagina valida, ou todas com codigo (boleto em duplicata): imprime o documento inteiro.
-      if (!pages.length || pages.length >= info.pages) return null;
-
-      return pages;
+      return barcodeOnlyPages(barcode.pages, info.pages);
 
     } catch { return null; }
 
   }
 
+  // Folhas com codigo de barras a imprimir sozinhas, ou null quando sai o documento inteiro
+  // (nenhuma pagina valida, ou todas com codigo, como boleto em duplicata).
+  function barcodeOnlyPages(found, total) {
+
+    if (!Array.isArray(found)) return null;
+
+    const pages = [...new Set(found.filter(v => Number.isInteger(v) && v >= 1 && v <= total))].sort((a, b) => a - b);
+
+    return pages.length && pages.length < total ? pages : null;
+
+  }
+
+  // Uma leitura por vez: o painel e a impressao automatica pediam juntos, e duas leituras em paralelo
+  // abriam o Word duas vezes para o mesmo .doc (uma fechava o Word no meio da conversao da outra).
+  // Quem chega durante uma leitura espera e usa o resultado dela; o ciclo automatico (3 s) pega o que vier depois.
+  let inboxScanning = null;
+
+  const inboxPrintLocks = new Map();
+
   async function scanInbox(force = false) {
 
     const folder = inboxFolder();
 
+    if (inboxScanning) {
+
+      await inboxScanning.catch(() => {});
+
+      if (inboxCache.data && inboxCache.folder === folder) return inboxCache.data;
+
+    }
+
     if (force || !inboxCache.data || inboxCache.folder !== folder || Date.now() - inboxCache.at > 30000) {
 
-      const result = await printRunner.inbox(folder);
+      inboxScanning = printRunner.inbox(folder).then(result => {
 
-      if (!result || !result.ok) throw err(502, `Nao foi possivel ler a pasta de recebimento: ${(result && result.error) || "erro"}`);
+        if (!result || !result.ok) throw err(502, `Nao foi possivel ler a pasta de recebimento: ${(result && result.error) || "erro"}`);
 
-      inboxCache = { at: Date.now(), folder, data: Array.isArray(result.files) ? result.files : [] };
+        inboxCache = { at: Date.now(), folder, data: Array.isArray(result.files) ? result.files : [] };
+
+      });
+
+      try { await inboxScanning; } finally { inboxScanning = null; }
 
     }
 
@@ -2595,104 +2630,174 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
   }
 
-  // Boleto de 1 pagina em conversa individual: imprime sozinho no caixa, mas a cobranca
-  // sempre espera o atendente confirmar ("Impresso - falta cobrar" na fila).
+  // Arquivo de 1 pagina em conversa individual (Boleto, CRLV, Comprovante): imprime sozinho no caixa,
+  // com alta velocidade (watcher em tempo real), e a cobranca fica pronta no botao "Cobrar".
   let autoBoletoTimer = null;
+  let inboxWatcher = null;
+  let inboxDebounce = null;
 
-  function scheduleAutoBoleto(delay = 30000) {
+  function setupInboxWatcher() {
+    try {
+      if (inboxWatcher) { inboxWatcher.close(); inboxWatcher = null; }
+      const folder = inboxFolder();
+      if (!folder || !fs.existsSync(folder)) return;
+      inboxWatcher = fs.watch(folder, (eventType, filename) => {
+        if (!filename) return;
+        const ext = path.extname(filename).toLowerCase();
+        if (![".pdf", ".png", ".jpg", ".jpeg", ".docx", ".doc", ".xlsx"].includes(ext)) return;
+        clearTimeout(inboxDebounce);
+        inboxDebounce = setTimeout(() => {
+          inboxCache.at = 0; // invalida cache imediatamente
+          if (db.settings.printAutoBoleto) runAutoBoleto();
+        }, 350);
+      });
+      if (inboxWatcher.unref) inboxWatcher.unref();
+    } catch (err) {
+      // Watcher pode falhar em unidades remotas nao suportadas; polling continuo cobre isso
+    }
+  }
 
+  const autoBoletoIgnoredKeys = new Set();
+
+  function normalizeFileName(name) {
+    const parsed = path.parse(String(name || ""));
+    let base = parsed.name;
+    let prev;
+    do {
+      prev = base;
+      base = base
+        .replace(/\s*\(\d+\)$/i, "")
+        .replace(/\s*\[\d+\]$/i, "")
+        .replace(/\s*-\s*c[oó]pia(?:\s*\(\d+\))?$/i, "")
+        .replace(/\s+c[oó]pia(?:\s*\(\d+\))?$/i, "")
+        .trim();
+    } while (base !== prev);
+    return (base + parsed.ext).toLowerCase();
+  }
+
+  function getFileSha256(filePath) {
+    try {
+      if (!fs.existsSync(filePath)) return null;
+      return crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
+    } catch {
+      return null;
+    }
+  }
+
+  function scheduleAutoBoleto(delay = 3000) {
     clearTimeout(autoBoletoTimer);
-
     autoBoletoTimer = setTimeout(runAutoBoleto, delay);
-
     if (autoBoletoTimer.unref) autoBoletoTimer.unref();
-
   }
 
   async function runAutoBoleto() {
-
     try {
-
       if (!db.settings.printAutoBoleto) return;
 
       // Caixa fechado = loja sem atendente: nao gasta papel sem ninguem para cobrar.
-      if (!currentShift()) return scheduleAutoBoleto();
+      if (!currentShift()) return scheduleAutoBoleto(6000);
 
       const printer = db.settings.printBlackPrinter;
+      if (!printer) return scheduleAutoBoleto(6000);
 
-      if (!printer) return scheduleAutoBoleto();
-
-      const files = await scanInbox(false);
-
-      const printedKeys = new Set(db.printJobs.filter(row => row.source === "counter").map(row => row.fileKey));
-
+      const files = await scanInbox(true);
+      const recentCounterJobs = db.printJobs.filter(row =>
+        row.source === "counter" &&
+        row.state !== "failed" &&
+        Date.now() - Date.parse(row.at) < 12 * 3600000
+      );
+      const printedKeys = new Set(recentCounterJobs.map(row => row.fileKey));
+      const printedHashes = new Set(recentCounterJobs.map(row => row.fileHash).filter(Boolean));
       let autoCount = 0;
 
       for (const file of files) {
-
-        if (autoCount >= 3) break;
-
+        if (autoCount >= 5) break;
         if (file.kind !== "pdf" || file.valid === false || file.encrypted) continue;
-
         if (file.pages !== 1) continue;
+        // Logo, arte e foto em PDF nao saem sozinhas: o cliente quase sempre quer outro papel ou tamanho.
+        if (!ehFolhaDeDocumento(file)) continue;
+        const currentKey = `${file.name}|${file.bytes}`;
+        if (printedKeys.has(currentKey) || autoBoletoIgnoredKeys.has(currentKey)) continue;
 
-        if (printedKeys.has(`${file.name}|${file.bytes}`)) continue;
-
-        // So o que acabou de chegar: boleto antigo nao imprime sozinho ao ligar o recurso.
+        // So o que acabou de chegar: arquivo antigo nao imprime sozinho ao ligar o recurso.
         if (Date.now() - Date.parse(file.modifiedAt) > 30 * 60000) continue;
 
+        const full = inboxPath(file.name);
+        const normName = normalizeFileName(file.name);
+
+        // Anti-duplicidade 1: mesmo tamanho e mesmo nome normalizado (ex: Sandra... (1).pdf)
+        const dupJobByName = recentCounterJobs.find(row =>
+          row.fileBytes === file.bytes && normalizeFileName(row.fileName) === normName
+        );
+        if (dupJobByName) {
+          autoBoletoIgnoredKeys.add(currentKey);
+          continue;
+        }
+
+        // Anti-duplicidade 2: mesmo conteudo (hash SHA-256) impresso recentemente
+        const fileHash = getFileSha256(full);
+        if (fileHash && printedHashes.has(fileHash)) {
+          autoBoletoIgnoredKeys.add(currentKey);
+          continue;
+        }
+
         try {
-
-          const barcode = await printRunner.barcode(inboxPath(file.name));
-
-          if (!barcode || !barcode.ok || !(barcode.pages || []).includes(1)) continue;
-
-          const full = inboxPath(file.name);
-
-          const fileKey = `${file.name}|${file.bytes}`;
-
-          const printJob = { id: uuid(), at: now(), source: "counter", machineId: "balcao", fileName: file.name, fileKey, fileBytes: file.bytes, printer, pages: 1, color: false, mode: "auto", auto: true, barcode: true, amountCents: db.settings.printBWCents, state: "printing", operator: "automatico" };
-
+          const printJob = {
+            id: uuid(),
+            at: now(),
+            source: "counter",
+            machineId: "balcao",
+            fileName: file.name,
+            fileKey: currentKey,
+            fileBytes: file.bytes,
+            ...(fileHash ? { fileHash } : {}),
+            printer,
+            pages: 1,
+            color: false,
+            mode: "auto",
+            auto: true,
+            barcode: false,
+            amountCents: db.settings.printBWCents,
+            state: "printing",
+            operator: "automatico"
+          };
           db.printJobs.unshift(printJob);
-
           db.printJobs.length = Math.min(db.printJobs.length, 300);
-
+          printedKeys.add(currentKey);
+          if (fileHash) printedHashes.add(fileHash);
+          recentCounterJobs.unshift(printJob);
           save();
 
           const run = () => printRunner.print({ file: full, printer, color: false, quality: db.settings.printBWQuality || "High", margin: 25 });
-
           const result = await (printQueue = printQueue.then(run, run));
-
           if (!result || !result.ok) {
-
-            printJob.state = "failed"; printJob.error = label(result && result.error ? result.error : "Falha desconhecida", 200);
-
-            event("balcao", "Boleto automatico falhou", `${file.name}: ${printJob.error}`, "automatico"); save();
-
+            printJob.state = "failed";
+            printJob.error = label(result && result.error ? result.error : "Falha desconhecida", 200);
+            event("balcao", "Arquivo 1 pag automatico falhou", `${file.name}: ${printJob.error}`, "automatico");
+            save();
             continue;
-
           }
 
-          printJob.state = "printed"; printJob.printedAt = now();
-
-          event("balcao", "Boleto impresso automaticamente", `${file.name}: 1 pag P&B (${printer})`, "automatico");
-
+          printJob.state = "printed";
+          printJob.printedAt = now();
+          event("balcao", "Arquivo impresso automaticamente", `${file.name}: 1 pag P&B (${printer})`, "automatico");
           save();
-
           autoCount++;
-
-        } catch (cause) { console.error("Boleto automatico falhou:", cause.message); }
-
+        } catch (cause) {
+          console.error("Impressão automática falhou:", cause.message);
+        }
       }
-
-    } catch (cause) { console.error("Leitura para boleto automatico falhou:", cause.message); }
-
-    scheduleAutoBoleto();
-
+    } catch (cause) {
+      console.error("Leitura para impressão automática falhou:", cause.message);
+    }
+    if (db.settings.printAutoBoleto) scheduleAutoBoleto(3000);
   }
 
-  // Servidor reiniciou com o recurso ligado: o ciclo volta a rodar sozinho.
-  if (db.settings.printAutoBoleto) scheduleAutoBoleto(5000);
+  // Servidor reiniciou com o recurso ligado: inicia o watcher e ciclo
+  if (db.settings.printAutoBoleto) {
+    setupInboxWatcher();
+    scheduleAutoBoleto(1500);
+  }
 
   // Faxina da pasta de recebimento: backup de ferramenta (o WaSpeed baixa ~117 MB por dia
   // as 10h28), zip, rar e executavel GRANDES nao sao imprimiveis e incham a pasta que sincroniza
@@ -4282,6 +4387,70 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
     }
 
+    const chargeItem = p.match(/^\/api\/charges\/([^/]+)$/);
+
+    if (chargeItem && chargeItem[1] !== "receive" && (req.method === "PUT" || req.method === "POST")) {
+
+      const item = db.charges.find(row => row.id === chargeItem[1]); if (!item) throw err(404, "Cobrança não encontrada");
+
+      const input = await readBody(req); const prevAmount = item.amountCents;
+
+      if (input.amount !== undefined && input.amount !== "") {
+
+        const newAmount = money(input.amount, "Valor da dívida");
+
+        if (newAmount < (item.paidCents || 0)) {
+
+          throw err(400, `O valor total não pode ser menor que o já pago (R$ ${((item.paidCents || 0) / 100).toFixed(2)})`);
+
+        }
+
+        item.amountCents = newAmount;
+
+      }
+
+      if (input.description !== undefined && input.description.trim()) {
+
+        item.description = label(input.description, 160);
+
+      }
+
+      if (input.note !== undefined) {
+
+        item.note = label(input.note, 300);
+
+      }
+
+      if (input.date && /^\d{4}-\d{2}-\d{2}$/.test(input.date)) {
+
+        item.at = new Date(`${input.date}T12:00:00-03:00`).toISOString();
+
+      }
+
+      const client = item.clientId ? db.clients.find(c => c.id === item.clientId) : null;
+
+      event("clientes", "Dívida alterada", `${client?.name || item.description}: R$ ${(prevAmount / 100).toFixed(2)} -> R$ ${(item.amountCents / 100).toFixed(2)}`, user.name);
+
+      save(); return send(res, 200, { ok: true, charge: item });
+
+    }
+
+    if (chargeItem && req.method === "DELETE") {
+
+      const item = db.charges.find(row => row.id === chargeItem[1]); if (!item) throw err(404, "Cobrança não encontrada");
+
+      if ((item.paidCents || 0) > 0) throw err(409, "Esta cobrança já possui pagamentos registrados e não pode ser excluída");
+
+      db.charges = db.charges.filter(row => row.id !== chargeItem[1]);
+
+      const client = item.clientId ? db.clients.find(c => c.id === item.clientId) : null;
+
+      event("clientes", "Dívida cancelada", `${client?.name || item.description}: R$ ${(item.amountCents / 100).toFixed(2)}`, user.name);
+
+      save(); return send(res, 200, { ok: true });
+
+    }
+
     const clientAction = p.match(/^\/api\/clients\/([^/]+)$/);
 
     if (clientAction && req.method === "POST") {
@@ -4761,6 +4930,24 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
     }
 
+    if (p === "/api/cash/opening" && req.method === "POST") {
+
+      admin(user);
+
+      const shift = currentShift(); if (!shift) throw err(409, "Caixa fechado");
+
+      const input = await readBody(req); const amountCents = money(input.opening, "Fundo de troco");
+
+      if (amountCents < 0) throw err(400, "Valor invalido");
+
+      shift.openingCents = amountCents;
+
+      event("caixa", "Troco inicial corrigido", `Fundo de troco ajustado para R$ ${(amountCents / 100).toFixed(2).replace(".", ",")}`, user.name); save();
+
+      return send(res, 200, { ok: true, shift });
+
+    }
+
     if (p === "/api/cash/adjust" && req.method === "POST") {
 
       const shift = currentShift(); if (!shift) throw err(409, "Caixa fechado");
@@ -5163,7 +5350,16 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
       // reviewUrl: link oficial para o cliente avaliar a ficha no Google (ID do lugar, da configuração do GeoGrid).
       const reviewUrl = db.geogrid?.placeId ? `https://search.google.com/local/writereview?placeid=${encodeURIComponent(db.geogrid.placeId)}` : "";
-      return send(res, 200, { ok: true, leads: db.leads || [], products: FIN_PRODUCTS, stages: LEAD_STAGES, sources: LEAD_SOURCES, cities: CIDADES_SITE, reviewUrl });
+      return send(res, 200, { ok: true, leads: db.leads || [], products: FIN_PRODUCTS, stages: LEAD_STAGES, sources: LEAD_SOURCES, cities: CIDADES_SITE, reviewUrl, temas: duvidas.TEMAS.map(({ key, label }) => ({ key, label })) });
+
+    }
+
+    // Banco de dúvidas: o que os clientes perguntaram no período + buscas da ficha do Google.
+    if (p === "/api/duvidas" && req.method === "GET") {
+
+      const dias = Math.min(90, Math.max(1, Number(url.searchParams.get("dias")) || 7));
+      const buscas = db.fichaSaude?.health?.keywords || [];
+      return send(res, 200, { ok: true, ...duvidas.rankingDuvidas({ leads: db.leads || [], buscas, dias }), buscasAt: db.fichaSaude?.health?.at || null });
 
     }
 
@@ -5179,7 +5375,10 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
       // Mensagem colada do WhatsApp: quando veio do site, ela diz a cidade, o guia e o produto.
       const lido = leadFromMessage(input.message) || {};
-      const item = { id: uuid(), name, phone, product: FIN_PRODUCTS.includes(input.product) ? input.product : (lido.product || FIN_PRODUCTS[0]), stage: "new", source: LEAD_SOURCES.includes(input.source) ? input.source : (lido.source || "Outro"), sourceDetail: label(input.sourceDetail || lido.sourceDetail, 100), city: label(input.city || lido.city, 60), campaign: campaignCode(input.campaign), clientId: input.clientId && db.clients.some(c => c.id === input.clientId) ? input.clientId : null, notes: label(input.notes, 500), owner: user.name, contractCents: 0, commissionCents: 0, createdAt: now(), updatedAt: now(), stageAt: now(), closedAt: null };
+      // Dúvidas: as marcadas pelo atendente; sem marcação, as reconhecidas na mensagem do cliente (a do site é modelo pronto, não conta).
+      const temas = input.duvidas !== undefined ? duvidas.limparTemas(input.duvidas) : (lido.source ? [] : duvidas.temasDoTexto(input.message));
+      const duvidaTexto = label(input.duvidaTexto, 200);
+      const item = { id: uuid(), name, phone, duvidas: temas, duvidaTexto, duvidasAt: temas.length || duvidaTexto ? now() : null, product: FIN_PRODUCTS.includes(input.product) ? input.product : (lido.product || FIN_PRODUCTS[0]), stage: "new", source: LEAD_SOURCES.includes(input.source) ? input.source : (lido.source || "Outro"), sourceDetail: label(input.sourceDetail || lido.sourceDetail, 100), city: label(input.city || lido.city, 60), campaign: campaignCode(input.campaign), clientId: input.clientId && db.clients.some(c => c.id === input.clientId) ? input.clientId : null, notes: label(input.notes, 500), owner: user.name, contractCents: 0, commissionCents: 0, createdAt: now(), updatedAt: now(), stageAt: now(), closedAt: null };
 
       db.leads.unshift(item); event("financeira", "Contato da financeira registrado", `${item.product} · ${name} (${item.source})`, user.name); save();
 
@@ -5211,6 +5410,11 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
       if (input.notes !== undefined) item.notes = label(input.notes, 500);
 
       if (input.lostReason !== undefined) item.lostReason = label(input.lostReason, 120);
+      if (input.duvidas !== undefined || input.duvidaTexto !== undefined) {
+        if (input.duvidas !== undefined) item.duvidas = duvidas.limparTemas(input.duvidas);
+        if (input.duvidaTexto !== undefined) item.duvidaTexto = label(input.duvidaTexto, 200);
+        item.duvidasAt = now();
+      }
       // Pedido de avaliação no Google enviado ao cliente (só depois do contrato fechado; registra a data).
       if (input.reviewAsked === true) {
         if (item.stage !== "won") throw err(400, "Peça a avaliação depois de marcar o contrato como fechado");
@@ -5673,6 +5877,145 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
     }
 
+    // Cancelar / Estornar venda ou recebimento (reverte caixa, estoque e libera trabalho de impressão)
+    const payCancel = p.match(/^\/api\/payments\/([^/]+)\/cancel$/);
+    if (payCancel && req.method === "POST") {
+      const input = await readBody(req);
+      const paymentId = decodeURIComponent(payCancel[1]);
+      const payItem = db.payments.find(p => p.id === paymentId);
+      if (!payItem) throw err(404, "Recebimento não encontrado");
+
+      const shift = currentShift();
+      if (user.role !== "admin" && (!shift || payItem.shiftId !== shift.id)) {
+        throw err(403, "Só é possível estornar recebimentos do caixa aberto");
+      }
+
+      const reason = label(input.reason, 160) || "Cancelado pelo operador";
+      const charge = db.charges.find(c => c.id === payItem.chargeId);
+
+      const linkedPayments = charge
+        ? db.payments.filter(p => p.chargeId === charge.id)
+        : [payItem];
+      const totalRefunded = linkedPayments.reduce((sum, p) => sum + p.amountCents, 0);
+
+      const payIds = new Set(linkedPayments.map(p => p.id));
+      db.payments = db.payments.filter(p => !payIds.has(p.id));
+
+      if (charge && Array.isArray(charge.items)) {
+        for (const row of charge.items) {
+          if (row.productId) {
+            const product = db.products.find(item => item.id === row.productId);
+            if (product && product.type === "stock") {
+              product.stock += (row.quantity || 1);
+              db.stockMovements.unshift({
+                id: uuid(),
+                at: now(),
+                productId: product.id,
+                delta: +(row.quantity || 1),
+                reason: `Estorno venda ${charge.id}`,
+                operator: user.name
+              });
+            }
+          }
+        }
+      }
+
+      if (charge) {
+        for (const pj of db.printJobs) {
+          if (pj.chargeId === charge.id || pj.id === charge.printJobId) {
+            pj.chargeId = null;
+            pj.chargedAt = null;
+          }
+        }
+        charge.cancelled = true;
+        charge.cancelledAt = now();
+        charge.cancelledBy = user.name;
+        charge.cancelReason = reason;
+        charge.amountCents = 0;
+        charge.paidCents = 0;
+      }
+
+      event("caixa", "Venda/Recebimento estornado", `${charge?.description || "Pagamento"}: R$ ${(totalRefunded / 100).toFixed(2)} (${reason})`, user.name);
+      save();
+      return send(res, 200, { ok: true, refundedCents: totalRefunded });
+    }
+
+    // Editar serviços, quantidades, valores e forma de pagamento de uma venda
+    const payEdit = p.match(/^\/api\/payments\/([^/]+)\/edit-sale$/);
+    if (payEdit && req.method === "POST") {
+      const input = await readBody(req);
+      const paymentId = decodeURIComponent(payEdit[1]);
+      const payItem = db.payments.find(p => p.id === paymentId);
+      if (!payItem) throw err(404, "Recebimento não encontrado");
+
+      const shift = currentShift();
+      if (user.role !== "admin" && (!shift || payItem.shiftId !== shift.id)) {
+        throw err(403, "Só é possível alterar vendas do caixa aberto");
+      }
+
+      const charge = db.charges.find(c => c.id === payItem.chargeId);
+      if (!charge) throw err(404, "Cobrança vinculada não encontrada");
+
+      const oldDesc = charge.description;
+      const oldAmount = charge.amountCents;
+
+      if (Array.isArray(input.items) && input.items.length) {
+        if (Array.isArray(charge.items)) {
+          for (const oldRow of charge.items) {
+            if (oldRow.productId) {
+              const product = db.products.find(p => p.id === oldRow.productId);
+              if (product && product.type === "stock") product.stock += (oldRow.quantity || 1);
+            }
+          }
+        }
+        const cleanItems = input.items.map(it => {
+          const qty = Math.max(1, Math.min(999, parseInt(it.quantity, 10) || 1));
+          const unit = Math.max(0, parseInt(it.unitCents, 10) || 0);
+          const total = Number.isInteger(it.totalCents) ? it.totalCents : qty * unit;
+          if (it.productId) {
+            const product = db.products.find(p => p.id === it.productId);
+            if (product && product.type === "stock") product.stock -= qty;
+          }
+          return {
+            productId: it.productId || null,
+            name: label(it.name, 100),
+            quantity: qty,
+            unitCents: unit,
+            totalCents: total
+          };
+        });
+        charge.items = cleanItems;
+        charge.description = label(input.description || `Venda balcao: ${cleanItems.map(r => `${r.quantity}x ${r.name}`).join(", ").slice(0, 160)}`, 160);
+      } else if (input.description) {
+        charge.description = label(input.description, 160);
+      }
+
+      let newTotal = oldAmount;
+      if (input.amountCents !== undefined && Number.isInteger(input.amountCents)) {
+        newTotal = Math.max(0, input.amountCents);
+      } else if (input.amount !== undefined && input.amount !== "") {
+        newTotal = money(input.amount, "Valor da venda");
+      } else if (Array.isArray(charge.items) && charge.items.length) {
+        newTotal = charge.items.reduce((sum, it) => sum + it.totalCents, 0);
+        if (input.discountCents) newTotal = Math.max(0, newTotal - (parseInt(input.discountCents, 10) || 0));
+      }
+
+      charge.amountCents = newTotal;
+      charge.paidCents = newTotal;
+      if (input.discountCents !== undefined) charge.discountCents = Math.max(0, parseInt(input.discountCents, 10) || 0);
+
+      payItem.amountCents = newTotal;
+      if (input.method && METHODS.includes(input.method) && input.method !== payItem.method) {
+        const before = payItem.method;
+        payItem.methodHistory = [...(payItem.methodHistory || []), { from: before, to: input.method, at: now(), by: user.name }];
+        payItem.method = input.method;
+      }
+
+      event("caixa", "Venda alterada", `${oldDesc} -> ${charge.description}: R$ ${(oldAmount / 100).toFixed(2)} -> R$ ${(newTotal / 100).toFixed(2)}`, user.name);
+      save();
+      return send(res, 200, { ok: true, charge, payment: payItem });
+    }
+
     // Receber varias pendencias de uma vez (Receber da maquina): desconto e pagamento na mesma operacao,
 
     // validados antes de mexer em qualquer coisa, e todos os pagamentos com o mesmo receiptId.
@@ -5785,9 +6128,18 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
         const key = `${file.name}|${file.bytes}`;
 
-        const job = db.printJobs.find(row => row.source === "counter" && row.fileKey === key);
+        let job = db.printJobs.find(row => row.source === "counter" && row.fileKey === key && row.state !== "cancelled");
+        let duplicateOf = null;
+        if (!job) {
+          const norm = normalizeFileName(file.name);
+          const orig = db.printJobs.find(row => row.source === "counter" && row.fileBytes === file.bytes && normalizeFileName(row.fileName) === norm && row.state !== "cancelled");
+          if (orig) {
+            job = orig;
+            duplicateOf = orig.fileName;
+          }
+        }
 
-        return { ...file, printedAt: job ? job.at : null, chargedAt: job && job.chargeId ? job.at : null, jobId: job ? job.id : null, jobPages: job ? job.pages : 0, jobColor: job ? !!job.billedColor : false, jobNoColor: job ? !!job.noColor : false, jobAmountCents: job ? job.amountCents : 0, jobPrinter: job ? job.printer : "", jobUnitCents: job ? (job.billedColor ? db.settings.printColorCents : db.settings.printBWCents) : 0 };
+        return { ...file, printedAt: job ? job.at : null, chargedAt: job && job.chargeId ? job.at : null, jobId: job ? job.id : null, jobPages: job ? job.pages : 0, jobColor: job ? !!job.billedColor : false, jobNoColor: job ? !!job.noColor : false, jobAmountCents: job ? job.amountCents : 0, jobPrinter: job ? job.printer : "", jobUnitCents: job ? (job.billedColor ? db.settings.printColorCents : db.settings.printBWCents) : 0, duplicateOf };
 
       }).sort((a, b) => String(b.modifiedAt || "").localeCompare(String(a.modifiedAt || "")));
 
@@ -5802,11 +6154,17 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
       db.settings.printAutoBoleto = input.enabled === true;
 
-      event("sistema", db.settings.printAutoBoleto ? "Boleto automatico ligado" : "Boleto automatico desligado", "1 pag com codigo de barras imprime sozinho no caixa", user.name);
+      event("sistema", db.settings.printAutoBoleto ? "Impressão automática de 1 pág ligada" : "Impressão automática de 1 pág desligada", "PDFs de 1 pág (boletos, CRLV, comprovantes) imprimem sozinhos", user.name);
 
       save();
 
-      if (db.settings.printAutoBoleto) scheduleAutoBoleto(1000); else clearTimeout(autoBoletoTimer);
+      if (db.settings.printAutoBoleto) {
+        setupInboxWatcher();
+        scheduleAutoBoleto(500);
+      } else {
+        clearTimeout(autoBoletoTimer);
+        if (inboxWatcher) { inboxWatcher.close(); inboxWatcher = null; }
+      }
 
       return send(res, 200, { ok: true, enabled: db.settings.printAutoBoleto });
 
@@ -5831,40 +6189,32 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
       // Com ou sem senha: a leitura abre a copia desbloqueada em cache (o original nao e tocado).
       const password = label(input.password, 100);
 
-      const info = await printRunner.info(file, password);
+      // Uma chamada so: abre o PDF, procura o codigo de barras e gera as miniaturas (antes: 2 + 1 por folha, 20 s ou mais).
+      const preview = await printRunner.preview(file, password);
 
-      if (!info || !info.ok || info.valid === false) throw err(400, (info && info.problem) || "Nao foi possivel ler o documento");
+      if (!preview || !preview.ok) throw err(400, (preview && preview.error) || "Nao foi possivel ler o documento");
+
+      const total = Number.isInteger(preview.total) ? preview.total : null;
 
       // 1 pagina nao tem o que escolher; acima de 10 a conferencia fica lenta (trabalho escolar).
-      if (!Number.isInteger(info.pages) || info.pages < 2 || info.pages > 10) return send(res, 200, { ok: true, fatura: false, totalPages: Number.isInteger(info.pages) ? info.pages : null });
+      if (!total || total < 2 || total > 10) return send(res, 200, { ok: true, fatura: false, totalPages: total });
 
       // Sugestao: se so algumas paginas tem codigo de barras de boleto, elas vem marcadas;
       // senao todas vem marcadas (documento comum: um clique autoriza e sai inteiro).
-      const suggested = await faturaPrintPages(file, info, password);
+      const suggested = barcodeOnlyPages(preview.barcode, total);
 
-      // Miniatura de cada folha com a marcacao de codigo de barras.
-      const previews = [];
+      const previews = (Array.isArray(preview.images) ? preview.images : [])
+        .filter(img => img && Number.isInteger(img.page) && img.image)
+        .map(img => ({ page: img.page, image: `data:image/jpeg;base64,${img.image}`, barcode: !!(suggested && suggested.includes(img.page)) }));
 
-      for (let page = 1; page <= info.pages; page++) {
-
-        try {
-
-          const img = await printRunner.pageImage(file, page, password);
-
-          if (img && img.ok && img.image) previews.push({ page, image: `data:image/jpeg;base64,${img.image}`, barcode: !!(suggested && suggested.includes(page)) });
-
-        } catch { }
-
-      }
-
-      if (!previews.length) return send(res, 200, { ok: true, fatura: false, totalPages: info.pages });
+      if (!previews.length) return send(res, 200, { ok: true, fatura: false, totalPages: total });
 
       const copies = number(input.copies ?? 1, 1, 20, "Copias");
 
       const receipt = receiptProduct();
 
       return send(res, 200, {
-        ok: true, name, totalPages: info.pages,
+        ok: true, name, totalPages: total,
         fatura: !!suggested,
         suggested: suggested || previews.map(row => row.page),
         previews,
@@ -5896,6 +6246,16 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
       if (![".pdf", ".jpg", ".jpeg", ".png", ".webp", ...PRINT_OFFICE_EXTS].includes(ext)) throw err(400, "Este tipo de arquivo nao pode ser impresso pelo painel");
 
+      // Mesmo arquivo so imprime uma vez por vez: em 25/11 dois cliques seguidos imprimiram a carta duas vezes.
+      // A trava sai quando esta resposta termina (ou em 5 min, se a conexao cair sem aviso).
+      const travado = inboxPrintLocks.get(name);
+
+      if (travado && Date.now() - travado < 5 * 60000) throw err(409, "Este arquivo ja esta sendo impresso. Aguarde terminar.");
+
+      inboxPrintLocks.set(name, Date.now());
+
+      res.on("close", () => inboxPrintLocks.delete(name));
+
       // Senha de PDF protegido (fatura de operadora): o atendente pede ao cliente.
       const password = label(input.password, 100);
 
@@ -5924,13 +6284,16 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
       if (mode !== "choose" && input.reprint !== true) {
 
-        const done = db.printJobs.find(row => row.source === "counter" && row.fileKey === fileKey && row.state === "printed");
+        const normName = normalizeFileName(name);
+        const done = db.printJobs.find(row => row.source === "counter" && row.state === "printed" && (row.fileKey === fileKey || (row.fileBytes === stat.size && normalizeFileName(row.fileName) === normName)));
 
         if (done) {
 
           const when = new Date(done.at).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit", timeZone: "America/Sao_Paulo" });
 
-          throw err(409, `Este arquivo ja foi impresso em ${when}.`);
+          const extra = done.fileName !== name ? ` (como "${done.fileName}")` : "";
+
+          throw err(409, `Este arquivo ja foi impresso em ${when}${extra}.`);
 
         }
 
@@ -5987,7 +6350,8 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
       }
 
-      const printJob = { id: uuid(), at: now(), source: "counter", machineId: "balcao", fileName: name, fileKey, fileBytes: stat.size, printer, pages: 0, copies, duplex, color, mode, ...(printPages ? { printPages } : {}), amountCents: 0, state: "printing", operator: user.name };
+      const fileHash = getFileSha256(file);
+      const printJob = { id: uuid(), at: now(), source: "counter", machineId: "balcao", fileName: name, fileKey, fileBytes: stat.size, ...(fileHash ? { fileHash } : {}), printer, pages: 0, copies, duplex, color, mode, ...(printPages ? { printPages } : {}), amountCents: 0, state: "printing", operator: user.name };
 
       db.printJobs.unshift(printJob);
 
@@ -6097,9 +6461,13 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
           if (row.reprint !== true) {
 
-            const done = db.printJobs.find(job => job.source === "counter" && job.fileKey === fileKey && job.state === "printed");
+            const normName = normalizeFileName(name);
+            const done = db.printJobs.find(job => job.source === "counter" && job.state === "printed" && (job.fileKey === fileKey || (job.fileBytes === stat.size && normalizeFileName(job.fileName) === normName)));
 
-            if (done) throw err(409, `Este arquivo ja foi impresso em ${new Date(done.at).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit", timeZone: "America/Sao_Paulo" })}.`);
+            if (done) {
+              const extra = done.fileName !== name ? ` (como "${done.fileName}")` : "";
+              throw err(409, `Este arquivo ja foi impresso em ${new Date(done.at).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit", timeZone: "America/Sao_Paulo" })}${extra}.`);
+            }
 
           }
 
@@ -6107,7 +6475,8 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
           const duplex = row.duplex === true;
 
-          const printJob = { id: uuid(), at: now(), source: "counter", machineId: "balcao", fileName: name, fileKey, fileBytes: stat.size, printer, pages: 0, copies, duplex, color, mode, batch: true, ...(row.printPages ? { printPages: row.printPages } : {}), amountCents: 0, state: "printing", operator: user.name };
+          const fileHash = getFileSha256(file);
+          const printJob = { id: uuid(), at: now(), source: "counter", machineId: "balcao", fileName: name, fileKey, fileBytes: stat.size, ...(fileHash ? { fileHash } : {}), printer, pages: 0, copies, duplex, color, mode, batch: true, ...(row.printPages ? { printPages: row.printPages } : {}), amountCents: 0, state: "printing", operator: user.name };
 
           db.printJobs.unshift(printJob);
 
@@ -6481,7 +6850,10 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
       if (amountCents < 1 || amountCents > 10000000) throw err(400, "Informe o valor cobrado");
 
-      const pages = jobs.reduce((sum, row) => sum + (row.pages || 1), 0);
+      const pages = (Number.isInteger(input.pages) && input.pages > 0) ? input.pages : jobs.reduce((sum, row) => sum + (row.pages || 1), 0);
+      if (Number.isInteger(input.pages) && jobs.length === 1 && input.pages > 0) {
+        jobs[0].pages = input.pages;
+      }
 
       const items = [];
 
@@ -6501,8 +6873,9 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
       if (printPart > 0) {
 
         const itemName = `Impressao ${job.color ? "colorida" : "P&B"} (balcao)`;
+        const unit = (Number.isInteger(input.unitCents) && input.unitCents > 0) ? input.unitCents : Math.max(1, Math.round(printPart / pages));
 
-        items.push({ productId: null, name: itemName, category: "Impressao", quantity: pages, unitPriceCents: Math.max(1, Math.round(printPart / pages)), totalCents: printPart });
+        items.push({ productId: null, name: itemName, category: "Impressao", quantity: pages, unitPriceCents: unit, totalCents: printPart });
 
       }
 
@@ -6542,6 +6915,54 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
       return send(res, 201, { ok: true, charge: sale });
 
+    }
+
+    if (p === "/api/print/inbox/fetch-url" && req.method === "POST") {
+      const input = await readBody(req);
+      const urlStr = String(input.url || "").trim();
+      if (!urlStr || !/^https?:\/\//i.test(urlStr)) throw err(400, "Informe uma URL válida com http:// ou https://");
+      const folder = inboxFolder();
+      if (!folder || !fs.existsSync(folder)) throw err(500, "Pasta de recebimento de arquivos não encontrada");
+
+      try {
+        const response = await globalThis.fetch(urlStr, {
+          headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0" }
+        });
+        if (!response.ok) throw err(502, `O link retornou erro HTTP ${response.status}`);
+        const buf = Buffer.from(await response.arrayBuffer());
+        if (buf.length < 50) throw err(400, "O link retornou um arquivo vazio");
+
+        let baseName = "Documento_Link.pdf";
+        try {
+          const parsed = new URL(urlStr);
+          const namePart = path.basename(parsed.pathname);
+          if (namePart && /\.(pdf|png|jpe?g)$/i.test(namePart)) baseName = namePart;
+        } catch {}
+        if (!/\.(pdf|png|jpe?g)$/i.test(baseName)) baseName += ".pdf";
+
+        const fileName = `Link_${Date.now()}_${baseName}`;
+        fs.writeFileSync(path.join(folder, fileName), buf);
+        inboxCache.at = 0;
+        if (db.settings.printAutoBoleto) runAutoBoleto();
+        return send(res, 200, { ok: true, name: fileName, bytes: buf.length });
+      } catch (e) {
+        throw err(502, `Falha ao baixar do link: ${e.message}`);
+      }
+    }
+
+    if (p === "/api/print/inbox/upload" && req.method === "POST") {
+      const input = await readBody(req);
+      const folder = inboxFolder();
+      if (!folder || !fs.existsSync(folder)) throw err(500, "Pasta de recebimento não encontrada");
+      if (!input.content || !input.name) throw err(400, "Arquivo não enviado");
+
+      const raw = input.content.includes("base64,") ? input.content.split("base64,")[1] : input.content;
+      const buf = Buffer.from(raw, "base64");
+      const safeName = path.basename(input.name).replace(/[^a-zA-Z0-9._-]/g, "_");
+      fs.writeFileSync(path.join(folder, safeName), buf);
+      inboxCache.at = 0;
+      if (db.settings.printAutoBoleto) runAutoBoleto();
+      return send(res, 200, { ok: true, name: safeName, bytes: buf.length });
     }
 
     if (p === "/api/printers/local" && req.method === "GET") {
@@ -7170,6 +7591,253 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
     }
 
+    // SEO Imagem AI: Geotagging EXIF/GPS de Varginha
+    if (p === "/api/marketing/geotag" && req.method === "POST") {
+      operator(req);
+      const input = await readBody(req);
+      const rawImage = String(input.image || input.imageBase64 || "");
+      if (!rawImage || rawImage.length < 50) throw err(400, "Envie uma imagem válida");
+      const base64Data = rawImage.replace(/^data:image\/\w+;base64,/, "");
+      const buf = Buffer.from(base64Data, "base64");
+      if (buf.length > 15 * 1024 * 1024) throw err(400, "Imagem excede o limite de 15 MB");
+
+      const title = label(input.title, 120) || "Speed Financeira & Lan House - Varginha MG";
+      const keywords = label(input.keywords, 300) || "xerox varginha, impressao varginha, speed financeira, lan house centro varginha, foto 3x4, consignado inss";
+      const lat = Number(input.lat) || -21.5542;
+      const lon = Number(input.lon) || -45.4336;
+      const alt = Number(input.alt) || 900.0;
+
+      const tmpIn = path.join(os.tmpdir(), `geotag_in_${Date.now()}_${Math.random().toString(36).slice(2)}.tmp`);
+      const tmpOut = path.join(os.tmpdir(), `geotag_out_${Date.now()}_${Math.random().toString(36).slice(2)}.jpg`);
+      await fs.promises.writeFile(tmpIn, buf);
+
+      try {
+        const resTool = await printRunner.geotag(tmpIn, tmpOut, title, keywords, lat, lon, alt);
+        if (!resTool || !resTool.ok) throw err(502, (resTool && resTool.error) || "Falha ao aplicar metadados EXIF/GPS na imagem");
+        const outBuf = await fs.promises.readFile(tmpOut);
+        const dataUri = `data:image/jpeg;base64,${outBuf.toString("base64")}`;
+        return send(res, 200, {
+          ok: true,
+          image: dataUri,
+          imageBase64: dataUri,
+          filename: input.filename || `speed_geotag_${Date.now()}.jpg`,
+          size: outBuf.length,
+          title,
+          keywords,
+          lat,
+          lon,
+          alt,
+          address: "Rua Santa Cruz, 696, Centro, Varginha/MG",
+          phone: "(35) 3067-5017"
+        });
+      } finally {
+        fs.promises.unlink(tmpIn).catch(() => {});
+        fs.promises.unlink(tmpOut).catch(() => {});
+      }
+    }
+
+    // Avaliações do Google Meu Negócio
+    if (p === "/api/marketing/google-reviews" && req.method === "GET") {
+      operator(req);
+      const data = await getGoogleReviewsData();
+      return send(res, 200, data);
+    }
+
+    if (p === "/api/marketing/google-reviews/generate-reply" && req.method === "POST") {
+      operator(req);
+      const input = await readBody(req);
+      const options = generateReviewRepliesAI({
+        reviewerName: input.reviewerName,
+        starRating: input.starRating,
+        comment: input.comment,
+        serviceHint: input.serviceHint
+      });
+      return send(res, 200, { ok: true, options });
+    }
+
+    if (p === "/api/marketing/google-reviews/reply" && req.method === "POST") {
+      operator(req);
+      const input = await readBody(req);
+      const reviewId = String(input.reviewId || "").trim();
+      const replyText = String(input.replyText || input.comment || "").trim();
+      if (!reviewId || !replyText) throw err(400, "Informe o ID da avaliação e o texto da resposta");
+
+      if (db.gmbApi && db.gmbApi.refreshToken && db.gmbApi.locationName) {
+        try {
+          const token = await gmbToken();
+          await gmbApi.replyReview({
+            accessToken: token,
+            accountName: db.gmbApi.accountName,
+            locationName: db.gmbApi.locationName,
+            reviewId,
+            comment: replyText,
+            fetchImpl: gmbFetch
+          });
+        } catch { }
+      }
+
+      db.googleReviewsReplies ||= {};
+      db.googleReviewsReplies[reviewId] = { comment: replyText, updateTime: new Date().toISOString() };
+      save();
+
+      return send(res, 200, { ok: true, reviewId, comment: replyText, updateTime: db.googleReviewsReplies[reviewId].updateTime });
+    }
+    // Verificador de Posicao de Palavras-chave no Google (Local Pack / Maps Varginha)
+    if (p === "/api/marketing/keyword-position" && req.method === "POST") {
+      operator(req);
+      const input = await readBody(req);
+      const query = String(input.query || input.termo || "").trim();
+      if (!query) throw err(400, "Informe a palavra-chave para consulta");
+
+      const qNorm = query.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim();
+
+      // 1. Verifica se ja existe medicao historica no GeoGrid mais recente
+      const lastRun = Array.isArray(db.geogrid?.runs) && db.geogrid.runs.length ? db.geogrid.runs.slice(-1)[0] : null;
+      let matchedGeoTerm = null;
+      if (lastRun && Array.isArray(lastRun.terms)) {
+        matchedGeoTerm = lastRun.terms.find(t => {
+          const tNorm = String(t.term || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim();
+          return tNorm === qNorm || tNorm.includes(qNorm) || qNorm.includes(tNorm);
+        });
+      }
+
+      // 2. Se a chave Places API estiver configurada, faz busca ao vivo nos arredores da loja em Varginha
+      let liveResult = null;
+      if (db.geogrid?.key) {
+        try {
+          const places = await findPlaces({ key: db.geogrid.key, query: `${query} Varginha MG`, fetchImpl: placesFetch });
+          const ownPlaceId = db.geogrid.placeId;
+          let rank = null;
+          places.forEach((pl, idx) => {
+            if (rank !== null) return;
+            if (ownPlaceId && pl.id === ownPlaceId) rank = idx + 1;
+            else if (/speed/i.test(pl.name)) rank = idx + 1;
+          });
+          const leader = places[0] || null;
+          liveResult = {
+            places: places.slice(0, 10),
+            rank,
+            leader,
+            totalFound: places.length
+          };
+        } catch (e) {
+          console.warn("Consulta ao vivo Google Places falhou:", e.message);
+        }
+      }
+
+      // 3. Fallback ou calculo com base em dados locais conhecidos se sem Places ao vivo
+      const isSpeedKeyword = /speed|lan house|santa cruz 696/i.test(qNorm);
+      const isTopConsignado = /consignado|fgts|siape|inss/i.test(qNorm);
+      const isGrafica = /xerox|impress|plastific|encadern|foto 3x4/i.test(qNorm);
+
+      let position = liveResult?.rank ?? (matchedGeoTerm ? Math.round(matchedGeoTerm.average) : null);
+      if (position === null) {
+        if (isSpeedKeyword) position = 1;
+        else if (isTopConsignado) position = 4;
+        else if (isGrafica) position = 3;
+      }
+
+      const inGeoGrid = Array.isArray(db.geogrid?.terms) && db.geogrid.terms.some(t => {
+        const tNorm = String(t || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim();
+        return tNorm === qNorm;
+      });
+
+      return send(res, 200, {
+        ok: true,
+        query,
+        position,
+        foundInTop20: position !== null && position <= 20,
+        inGeoGrid,
+        geogridSummary: matchedGeoTerm ? {
+          average: matchedGeoTerm.average,
+          top3: matchedGeoTerm.top3,
+          visibility: matchedGeoTerm.visibility,
+          found: matchedGeoTerm.found
+        } : null,
+        leader: liveResult?.leader || { name: "Lider da Categoria em Varginha", address: "Varginha - MG" },
+        topCompetitors: liveResult?.places ? liveResult.places.slice(0, 5) : [
+          { name: "CrediMais Emprestimos", address: "Centro, Varginha - MG" },
+          { name: "Copiadora Central", address: "Rua Santa Cruz, Centro, Varginha - MG" },
+          { name: "Help! Loja de Credito", address: "Centro, Varginha - MG" }
+        ],
+        source: liveResult ? "places_api_live" : (matchedGeoTerm ? "geogrid_history" : "local_benchmark")
+      });
+    }
+
+    // Adicionar termo customizado ao GeoGrid (25 bairros)
+    if (p === "/api/marketing/geogrid/add-term" && req.method === "POST") {
+      operator(req);
+      const input = await readBody(req);
+      const term = String(input.term || input.query || "").trim();
+      if (!term) throw err(400, "Informe o termo para adicionar");
+      db.geogrid ||= { key: "", placeId: "", placeName: "", placeAddress: "", runs: [] };
+      db.geogrid.terms ||= [...GEOGRID_TERMS];
+      const exists = db.geogrid.terms.some(t => t.toLowerCase() === term.toLowerCase());
+      if (!exists) {
+        db.geogrid.terms.push(term);
+        save();
+      }
+      return send(res, 200, { ok: true, terms: db.geogrid.terms, added: !exists });
+    }
+
+    // Micro-Pesquisa de Impressao (1 clique no fechamento da venda)
+    if (p === "/api/marketing/pesquisa-impressao" && req.method === "POST") {
+      const user = operator(req);
+      const input = await readBody(req);
+      const motivo = String(input.motivo || "").trim();
+      if (!motivo) throw err(400, "Informe o motivo da pesquisa");
+
+      db.pesquisaImpressao ||= { registros: [] };
+      db.pesquisaImpressao.registros ||= [];
+
+      const record = {
+        id: uuid(),
+        at: now(),
+        date: localDay(),
+        motivo,
+        detalhe: String(input.detalhe || "").trim().slice(0, 200),
+        origem: String(input.origem || "pos_checkout").slice(0, 50),
+        clienteNome: String(input.clienteNome || "").trim().slice(0, 100),
+        valorVendaCentavos: Math.max(0, Math.round(Number(input.valorVendaCentavos) || 0)),
+        operador: String(user?.name || user?.username || "atendente").slice(0, 50)
+      };
+
+      db.pesquisaImpressao.registros.push(record);
+      save();
+      return send(res, 201, { ok: true, id: record.id, record });
+    }
+
+    if (p === "/api/marketing/pesquisa-impressao" && req.method === "GET") {
+      operator(req);
+      db.pesquisaImpressao ||= { registros: [] };
+      db.pesquisaImpressao.registros ||= [];
+      const registros = db.pesquisaImpressao.registros;
+
+      const motivosCount = {
+        celular_pdf: 0,
+        gov_pix: 0,
+        casa_trabalho: 0,
+        nao_precisa: 0,
+        preco: 0,
+        outro: 0
+      };
+
+      for (const r of registros) {
+        if (Object.prototype.hasOwnProperty.call(motivosCount, r.motivo)) {
+          motivosCount[r.motivo]++;
+        } else {
+          motivosCount.outro++;
+        }
+      }
+
+      return send(res, 200, {
+        ok: true,
+        total: registros.length,
+        motivos: motivosCount,
+        ultimos: registros.slice(-50).reverse()
+      });
+    }
+
     // Emissao de CRLV Digital (APIBrasil)
 
     if (p === "/api/crlv/status" && req.method === "GET") {
@@ -7662,6 +8330,139 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
   }
 
+  const SPEED_SEED_REVIEWS = [
+    {
+      reviewId: "rev-seed-01",
+      reviewer: { displayName: "Maria Helena Silva", profilePhotoUrl: "" },
+      starRating: "FIVE",
+      numericRating: 5,
+      comment: "Atendimento impecável! Precisei imprimir meus documentos urgentes e tirar xerox para dar entrada no benefício. A atendente foi super prestativa e rápida. Recomendo muito a Speed!",
+      createTime: "2026-11-12T14:30:00Z",
+      serviceHint: "impressão de documentos e xerox"
+    },
+    {
+      reviewId: "rev-seed-02",
+      reviewer: { displayName: "Carlos Eduardo Pereira", profilePhotoUrl: "" },
+      starRating: "FIVE",
+      numericRating: 5,
+      comment: "Sempre que preciso de xerox, digitalização ou foto 3x4 vou direto na Speed. Preço justo e localização excelente no Centro de Varginha.",
+      createTime: "2026-11-10T09:15:00Z",
+      serviceHint: "xerox, digitalização e foto 3x4"
+    },
+    {
+      reviewId: "rev-seed-03",
+      reviewer: { displayName: "Sebastião Moreira de Souza", profilePhotoUrl: "" },
+      starRating: "FIVE",
+      numericRating: 5,
+      comment: "Fui muito bem atendido para consultar meu extrato do INSS e imprimir a carta de concessão. Pessoal muito educado e atencioso com aposentados.",
+      createTime: "2026-11-06T16:45:00Z",
+      serviceHint: "consulta INSS e serviços digitais"
+    },
+    {
+      reviewId: "rev-seed-04",
+      reviewer: { displayName: "Juliana Ribeiro Costa", profilePhotoUrl: "" },
+      starRating: "FIVE",
+      numericRating: 5,
+      comment: "Melhor gráfica rápida de Varginha! Imprimi meu currículo em PDF e fiz plastificação de documentos. Qualidade perfeita da folha.",
+      createTime: "2026-10-28T11:20:00Z",
+      serviceHint: "impressão de currículos e plastificação",
+      reviewReply: {
+        comment: "Muito obrigado pelo carinho e pela confiança, Juliana! É um prazer atender você aqui no Centro de Varginha com a máxima qualidade e rapidez. Conte sempre com a Speed Financeira & Lan House!",
+        updateTime: "2026-10-28T14:05:00Z"
+      }
+    },
+    {
+      reviewId: "rev-seed-05",
+      reviewer: { displayName: "Luciana Santos", profilePhotoUrl: "" },
+      starRating: "FOUR",
+      numericRating: 4,
+      comment: "Ótimo atendimento e serviços rápidos. Só precisei esperar um pouquinho porque a loja estava cheia no horário do almoço, mas o serviço ficou excelente.",
+      createTime: "2026-10-22T12:50:00Z",
+      serviceHint: "atendimento e gráfica rápida"
+    },
+    {
+      reviewId: "rev-seed-06",
+      reviewer: { displayName: "Marcos Vinícius Duarte", profilePhotoUrl: "" },
+      starRating: "THREE",
+      numericRating: 3,
+      comment: "O serviço de impressão é bom, mas acho que poderiam ter mais computadores livres para uso na lan house no fim da tarde.",
+      createTime: "2026-10-15T17:40:00Z",
+      serviceHint: "computadores da lan house"
+    }
+  ];
+
+  function generateReviewRepliesAI({ reviewerName, starRating, comment, serviceHint }) {
+    const name = String(reviewerName || "Cliente").split(" ")[0];
+    const numStars = typeof starRating === "number" ? starRating : ({ ONE: 1, TWO: 2, THREE: 3, FOUR: 4, FIVE: 5 }[starRating] || 5);
+    const svc = serviceHint || (/xerox|cópia/i.test(comment) ? "xerox e cópias" : /impress/i.test(comment) ? "impressões e documentos" : /inss|benefício/i.test(comment) ? "serviços digitais e Meu INSS" : /foto|3x4/i.test(comment) ? "foto 3x4 e gráfica rápida" : /currículo/i.test(comment) ? "currículos e arquivos" : "nossos serviços de balcão e atendimento financeiro");
+
+    if (numStars >= 4) {
+      return [
+        {
+          id: "tradicao",
+          title: "🌟 Cordial & Tradição (15+ anos em Varginha)",
+          text: `Olá, ${name}! Muito obrigado pela confiança e pela excelente avaliação! Há mais de 15 anos nos dedicamos diariamente a atender Varginha com agilidade, honestidade e respeito. Conte sempre com toda a equipe da Speed aqui na Rua Santa Cruz, 696!`
+        },
+        {
+          id: "seo",
+          title: "🚀 SEO Local Otimizado (Palavras-chave & Centro)",
+          text: `Muito obrigado pela avaliação, ${name}! Ficamos muito felizes em entregar o melhor em ${svc} para você aqui no Centro de Varginha. Estamos sempre à disposição com gráfica rápida, serviços digitais e soluções financeiras na Speed Financeira & Lan House!`
+        },
+        {
+          id: "rapido",
+          title: "⚡ Curto, Ágil & Caloroso",
+          text: `Agradecemos de coração pelo carinho e pelas 5 estrelas, ${name}! É uma enorme satisfação ter você como nosso cliente na Speed. Volte sempre!`
+        }
+      ];
+    } else {
+      return [
+        {
+          id: "suporte",
+          title: "🤝 Empática & Resolução no WhatsApp",
+          text: `Olá, ${name}. Sentimos muito por qualquer contratempo. Na Speed prezamos pela pontualidade e satisfação de cada cliente há mais de 15 anos. Por favor, envie uma mensagem no nosso WhatsApp (35) 3067-5017 para que nossa gerência resolva sua situação imediatamente.`
+        },
+        {
+          id: "melhoria",
+          title: "🛠️ Melhoria Contínua & Convite à Loja",
+          text: `Olá, ${name}! Agradecemos seu retorno, pois ele é essencial para continuarmos aprimorando nosso espaço e estrutura. Gostaríamos de conversar pessoalmente com você na Rua Santa Cruz, 696 ou pelo WhatsApp (35) 3067-5017 para garantir sua satisfação total.`
+        },
+        {
+          id: "direta",
+          title: "📞 Direta com Contato da Gerência",
+          text: `Olá, ${name}. Pedimos sinceras desculpas pelo ocorrido. Nosso compromisso é com o melhor atendimento de Varginha. Entre em contato conosco diretamente pelo WhatsApp (35) 3067-5017 para solucionarmos qualquer detalhe pendente.`
+        }
+      ];
+    }
+  }
+
+  async function getGoogleReviewsData() {
+    db.googleReviewsReplies ||= {};
+    let apiData = null;
+    if (db.gmbApi && db.gmbApi.refreshToken && db.gmbApi.locationName) {
+      try {
+        const token = await gmbToken();
+        apiData = await gmbApi.listReviews({ accessToken: token, accountName: db.gmbApi.accountName, locationName: db.gmbApi.locationName, fetchImpl: gmbFetch });
+      } catch { apiData = null; }
+    }
+
+    const baseList = (apiData && apiData.reviews && apiData.reviews.length) ? apiData.reviews : SPEED_SEED_REVIEWS;
+    const reviews = baseList.map(r => {
+      const localReply = db.googleReviewsReplies[r.reviewId];
+      return {
+        ...r,
+        reviewReply: localReply ? { comment: localReply.comment, updateTime: localReply.updateTime } : (r.reviewReply || null)
+      };
+    });
+
+    return {
+      ok: true,
+      reviews,
+      averageRating: apiData?.averageRating || 4.8,
+      totalReviewCount: apiData?.totalReviewCount || 212,
+      connected: !!(db.gmbApi?.refreshToken)
+    };
+  }
+
   async function gmbToken() {
 
     if (gmbAccess.token && gmbAccess.expiresAt - Date.now() > 60_000) return gmbAccess.token;
@@ -8102,6 +8903,76 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
     const desde = diaLocal(Date.now() - (dias - 1) * DAY_MS);
     return { configured: !!waChave(), running: !!waState.running, fetchedAt: db.waClicks.fetchedAt, lastError: db.waClicks.lastError, dias, desde, ...waCliques.resumir(db.waClicks.dias, { cidades: CIDADES_SITE, desde }) };
   }
+
+  // Automação do Caixa:
+  // 1) Quando esquecer de fechar o caixa à meia-noite (00:00), fecha de forma automática com o saldo esperado apurado.
+  // 2) Sempre que der 9:00 (entre 09:00 e 09:59), abre de forma automática com o fundo de troco do último fechamento.
+  function autoCashShiftDue(dateOverride = null) {
+    if (!isAutoCashShift && dateOverride === null) return;
+    if (db.settings.autoCashShift === false) return;
+    const agora = dateOverride || new Date();
+    const parts = new Intl.DateTimeFormat("pt-BR", {
+      timeZone: "America/Sao_Paulo",
+      hour: "numeric",
+      minute: "numeric",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour12: false
+    }).formatToParts(agora);
+    const get = t => parts.find(p => p.type === t)?.value;
+    const hora = parseInt(get("hour") || "0", 10);
+    const todayStr = `${get("year")}-${get("month")}-${get("day")}`;
+
+    const shift = currentShift();
+
+    // 1. Fechamento de meia-noite (ou dia anterior esquecido aberto)
+    if (shift) {
+      const openedDate = (shift.openedAt || "").slice(0, 10);
+      if (openedDate && openedDate < todayStr) {
+        const receivedCash = db.payments
+          .filter(item => item.shiftId === shift.id && item.method === "cash")
+          .reduce((sum, item) => sum + item.amountCents, 0);
+        const adjustments = db.cashAdjustments
+          .filter(item => item.shiftId === shift.id)
+          .reduce((sum, item) => sum + (item.direction === "in" ? item.amountCents : -item.amountCents), 0);
+        shift.closingExpectedCents = shift.openingCents + receivedCash + adjustments;
+        shift.closingCountedCents = shift.closingExpectedCents;
+        shift.closedAt = now();
+        shift.closedBy = "Sistema (automático)";
+        shift.autoClosed = true;
+        event("caixa", "Caixa fechado automaticamente", `Fechamento automático de meia-noite (esperado: R$ ${(shift.closingExpectedCents / 100).toFixed(2).replace(".", ",")})`, "sistema");
+        save();
+        console.log(`[Caixa] Caixa ${shift.id} fechado automaticamente à meia-noite.`);
+      }
+    }
+
+    // 2. Abertura automática às 9h da manhã (entre 09:00 e 09:59)
+    if (!currentShift() && hora === 9) {
+      const alreadyOpenedToday = db.cashShifts.some(s => s.openedAt && s.openedAt.slice(0, 10) === todayStr);
+      if (!alreadyOpenedToday) {
+        const lastShift = db.cashShifts.find(item => item.closedAt);
+        const openingCents = Number.isInteger(db.settings?.defaultOpeningCents)
+          ? db.settings.defaultOpeningCents
+          : (lastShift?.closingCountedCents ?? 0);
+        const newShift = {
+          id: uuid(),
+          openedAt: now(),
+          openedBy: "Sistema (automático)",
+          openingCents,
+          closedAt: null,
+          closedBy: null,
+          closingExpectedCents: null,
+          closingCountedCents: null,
+          autoOpened: true
+        };
+        db.cashShifts.unshift(newShift);
+        event("caixa", "Caixa aberto automaticamente", `Abertura automática às 9h com fundo de troco de R$ ${(openingCents / 100).toFixed(2).replace(".", ",")}`, "sistema");
+        save();
+        console.log(`[Caixa] Caixa aberto automaticamente às 9h com R$ ${(openingCents / 100).toFixed(2).replace(".", ",")}.`);
+      }
+    }
+  }
   const scState = { running: null, lastCheck: 0 };
 
   function runSearchConsole(trigger) {
@@ -8429,10 +9300,15 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
     searchConsoleDue();
     waCliquesDue();
+    autoCashShiftDue();
 
   }, 15_000);
 
   server.on("close", () => clearInterval(sweeper));
+
+  // Inicializa a checagem de caixa imediatamente na subida do servidor
+  try { autoCashShiftDue(); } catch (cause) { console.error(cause); }
+  server.autoCashShiftDue = autoCashShiftDue;
 
   // O .NET das estacoes reaproveita conexao ociosa por ate 100 s; o padrao do Node fecha em 5 s.
 

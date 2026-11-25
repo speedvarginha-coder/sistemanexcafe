@@ -1269,6 +1269,12 @@ test("despesas: foto lida por OCR, fatura do cartao em lote, despesa fixa mensal
     assert.equal(open.amountCents - open.paidCents, 1250);
     assert.equal(open.proofs.length, 1, "print anexado como prova");
     assert.equal((await request(`/api/charges/${debt.payload.charge.id}/proof/${open.proofs[0].id}`)).status, 200);
+    // Edita a dívida (aumenta o valor de R$ 12,50 para R$ 25,00)
+    const updated = await request(`/api/charges/${debt.payload.charge.id}`, { amount: 25.0, note: "Aumentou valor da dívida" }, "PUT");
+    assert.equal(updated.status, 200);
+    assert.equal(updated.payload.charge.amountCents, 2500);
+    const openAfterEdit = (await request("/api/state")).payload.openCharges.find(c => c.id === debt.payload.charge.id);
+    assert.equal(openAfterEdit.amountCents - openAfterEdit.paidCents, 2500, "dívida reflete novo valor aumentado");
   } finally {
     await new Promise(resolve => server.close(resolve));
     fs.rmSync(dataDir, { recursive: true, force: true });
@@ -1626,6 +1632,11 @@ test("fatura: cartao de autorizacao mostra a folha do boleto e imprime so o que 
     info: async (file, password) => { senhas.push(password); return { ok: true, pages: 3, kind: "pdf", valid: true }; },
     barcode: async (file, password) => { senhas.push(password); return { ok: true, total: 3, pages: [1] }; },
     pageImage: async (file, page, password) => { senhas.push(password); return { ok: true, page, total: 3, image: Buffer.from("imagem-jpg-fake").toString("base64") }; },
+    preview: async (file, password) => {
+      senhas.push(password);
+      const image = Buffer.from("imagem-jpg-fake").toString("base64");
+      return { ok: true, total: 3, barcode: [1], images: [1, 2, 3].map(page => ({ page, image })) };
+    },
     print: async job => {
       printed.push(job);
       // O spooler devolve as paginas reais que sairam: as pedidas ou todas.
@@ -1694,6 +1705,48 @@ test("fatura: cartao de autorizacao mostra a folha do boleto e imprime so o que 
     assert.equal(pagoComSenha.status, 200);
     assert.equal(pagoComSenha.payload.pages, 2);
     assert.equal(printed[printed.length - 1].pages, "1,2", "com senha imprime so as autorizadas");
+  } finally { await new Promise(resolve => server.close(resolve)); }
+});
+
+test("impressao: dois cliques seguidos no mesmo arquivo imprimem uma vez so", async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "lanhouse-clique-duplo-"));
+  const inboxDir = fs.mkdtempSync(path.join(os.tmpdir(), "lanhouse-clique-duplo-inbox-"));
+  fs.writeFileSync(path.join(inboxDir, "carta.pdf"), Buffer.concat([Buffer.from("%PDF-1.4 teste"), Buffer.alloc(8)]));
+  const printed = [];
+  let liberar;
+  const spooler = new Promise(resolve => { liberar = resolve; });
+  const printRunner = {
+    list: async () => ({ ok: true, printers: ["HP Laser MFP 432 PCL6"] }),
+    info: async () => ({ ok: true, pages: 4, kind: "pdf", valid: true }),
+    barcode: async () => ({ ok: true, total: 4, pages: [] }),
+    print: async job => { printed.push(job); await spooler; return { ok: true, pages: 4 }; },
+  };
+  const server = createApp({ dataDir, printRunner });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  let cookie = "";
+  async function request(route, data) {
+    const headers = { "content-type": "application/json", origin: base };
+    if (cookie) headers.cookie = cookie;
+    const response = await fetch(base + route, { method: "POST", headers, body: JSON.stringify(data) });
+    return { status: response.status, payload: await response.json() };
+  }
+  try {
+    await request("/api/setup", { name: "admin", password: "senha-teste-123" });
+    const login = await fetch(`${base}/api/login`, { method: "POST", headers: { "content-type": "application/json", origin: base }, body: JSON.stringify({ name: "admin", password: "senha-teste-123" }) });
+    cookie = login.headers.get("set-cookie").split(";")[0];
+    assert.equal((await request("/api/settings/print-route", { black: "HP Laser MFP 432 PCL6", color: "HP Laser MFP 432 PCL6", inboxDir })).status, 200);
+    const primeiro = request("/api/print/inbox/print", { name: "carta.pdf", mode: "bw", copies: 1, fullDoc: true });
+    while (!printed.length) await new Promise(resolve => setTimeout(resolve, 10));
+    const segundo = await request("/api/print/inbox/print", { name: "carta.pdf", mode: "bw", copies: 1, fullDoc: true });
+    assert.equal(segundo.status, 409, "segundo clique com o primeiro ainda imprimindo e recusado");
+    liberar();
+    assert.equal((await primeiro).status, 200);
+    assert.equal(printed.length, 1, "a carta sai uma vez so");
+    // Terminou: reimprimir de proposito volta a funcionar.
+    const depois = await request("/api/print/inbox/print", { name: "carta.pdf", mode: "bw", copies: 1, fullDoc: true, reprint: true });
+    assert.equal(depois.status, 200);
+    assert.equal(printed.length, 2);
   } finally { await new Promise(resolve => server.close(resolve)); }
 });
 

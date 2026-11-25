@@ -172,7 +172,8 @@ function metricValue(key, r, days, db, start, end) {
 // reportFor(start, end) devolve o relatório do período; today no formato AAAA-MM-DD.
 function actionEffect(action, reportFor, today, db, shiftDay) {
   if (!action.metric || !METRICS[action.metric] || !action.doneAt) return null;
-  const pivot = action.doneAt.slice(0, 10);
+  const doneDay = action.doneAt.slice(0, 10);
+  const pivot = doneDay > today ? today : doneDay;
   const beforeStart = shiftDay(pivot, -14), beforeEnd = shiftDay(pivot, -1);
   const afterEnd = [shiftDay(pivot, 13), today].sort()[0];
   const afterDays = daysBetween(pivot, afterEnd);

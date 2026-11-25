@@ -73,3 +73,12 @@
 .via-blue-50\/30{--tw-gradient-stops:var(--tw-gradient-from),rgb(239 246 255 / 0.3),var(--tw-gradient-to,rgb(239 246 255 / 0))}
 .via-green-50\/20{--tw-gradient-stops:var(--tw-gradient-from),rgb(240 253 244 / 0.2),var(--tw-gradient-to,rgb(240 253 244 / 0))}
 .via-red-50\/15{--tw-gradient-stops:var(--tw-gradient-from),rgb(254 242 242 / 0.15),var(--tw-gradient-to,rgb(254 242 242 / 0))}
+
+/* SpeedGeo embarcado: cabeçalho e relatórios. */
+@media screen {
+  body:has(> header.app-header) { background: #edf2f1; color: #203736; }
+  body > header.app-header { background: #123936; border-bottom: 3px solid #d7b469; }
+  body:has(> header.app-header) > main { width: 100%; }
+  body:has(> header.app-header) main h2 { letter-spacing: -.025em; }
+  body:has(> header.app-header) main table { font-variant-numeric: tabular-nums; }
+}
