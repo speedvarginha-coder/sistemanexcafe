@@ -20,3 +20,6 @@ server/public/crlv/
 __pycache__/
 # Arquivo de lixo grande movido da pasta de recebimento (faxina do servidor)
 _arquivos-nao-imprimiveis/
+
+# Credenciais das APIs de anuncio (Google Ads e Meta Ads)
+server/data/ads-credentials.json

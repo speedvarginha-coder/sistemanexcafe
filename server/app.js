@@ -21,6 +21,7 @@ const { readProducts } = require("./importar-produtos");
 const { suggestActions, METRICS, actionEffect, goalProgress, TEMPLATES } = require("./plano-acao");
 
 const { syncMarketing, DEFAULT_MARKETING_SOURCE, TASK_NAME: MARKETING_SYNC_TASK, RESULT_FILE: MARKETING_SYNC_RESULT } = require("./marketing-sync");
+const { fetchAdsResults, mergeAdsResults } = require("./ads-api");
 
 const { groupOf, PB_GROUP, DEFAULT_PRINT_TIERS, tierUnitCents, parsePrintTiers, normalizationPlan, applyNormalization, revertNormalization } = require("./grupos");
 
@@ -3346,6 +3347,73 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
   }
 
+  // Anuncios: Google Ads e Meta Ads. As credenciais ficam em data/ads-credentials.json
+  // (fora do git). Sem esse arquivo nada roda e nada aparece no painel.
+  // O que vem da API entra como resultado do dia, por campanha; o que foi digitado a mao
+  // e preservado. Roda no maximo a cada 6h, junto com o vigia da pasta.
+  const adsCredFile = path.join(dataDir, "ads-credentials.json");
+  const adsSweep = { at: 0, running: false };
+
+  function readAdsCredentials() {
+
+    try { return JSON.parse(fs.readFileSync(adsCredFile, "utf8")); } catch { return null; }
+
+  }
+
+  async function pullAdsResults() {
+
+    if (adsSweep.running || Date.now() - adsSweep.at < 6 * 3600000) return { pulado: true };
+
+    const cred = readAdsCredentials();
+
+    if (!cred || (!cred.google_ads && !cred.meta_ads)) return { pulado: true, motivo: "sem credenciais" };
+
+    adsSweep.at = Date.now();
+
+    adsSweep.running = true;
+
+    try {
+
+      const { registros, erros } = await fetchAdsResults(cred);
+
+      if (registros.length) {
+
+        const chave = "speed_resultados_reais_v1";
+
+        let atuais = [];
+
+        try { atuais = JSON.parse(db.marketing.store[chave] || "[]"); } catch { atuais = []; }
+
+        db.marketing.store[chave] = JSON.stringify(mergeAdsResults(atuais, registros));
+
+        db.marketing.updatedAt = now();
+
+        event("sistema", "Anuncios sincronizados", `${registros.length} linha(s) de Google Ads e Meta Ads entraram nos resultados`, "marketing");
+
+        save();
+
+      }
+
+      if (erros.length) {
+
+        event("sistema", "Falha ao ler anuncios", label(erros.map(row => `${row.fonte}: ${row.erro}`).join("; "), 190), "marketing");
+
+        save();
+
+      }
+
+      return { registros: registros.length, erros };
+
+    } catch (cause) {
+
+      console.error("Leitura dos anuncios falhou:", cause.message);
+
+      return { registros: 0, erros: [{ fonte: "geral", erro: cause.message }] };
+
+    } finally { adsSweep.running = false; }
+
+  }
+
   // Quarentena de duplicados: o que ficou 7 dias sem uso e so copia do arquivo da fila.
   // Roda no maximo a cada 6h, junto com o vigia da pasta.
   const duplicateSweep = { at: 0, running: false };
@@ -3533,6 +3601,8 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
       purgeOldBackups();
 
       backupDatabaseToDrive();
+
+      pullAdsResults();
 
       purgeDuplicateFolder(folder);
 
@@ -8250,6 +8320,28 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
     if (p === "/api/marketing/sync" && req.method === "GET") { admin(user); return send(res, 200, { ok: true, configured: !!mkSource, running: !!mkSync.running, last: readMarketingSync() }); }
 
     if (p === "/api/marketing/sync" && req.method === "POST") { admin(user); return send(res, 200, { ok: true, result: await runMarketingSync() }); }
+
+    if (p === "/api/marketing/ads/run" && req.method === "POST") {
+
+      admin(user);
+
+      adsSweep.at = 0;
+
+      const resultado = await pullAdsResults();
+
+      return send(res, 200, { ok: true, resultado });
+
+    }
+
+    if (p === "/api/marketing/ads" && req.method === "GET") {
+
+      admin(user);
+
+      const cred = readAdsCredentials();
+
+      return send(res, 200, { ok: true, configurado: { google_ads: !!cred?.google_ads, meta_ads: !!cred?.meta_ads }, ultima: adsSweep.at ? new Date(adsSweep.at).toISOString() : null });
+
+    }
 
     if (p === "/api/marketing/geogrid" && req.method === "GET") { admin(user); return send(res, 200, { ok: true, geogrid: geogridView() }); }
 
