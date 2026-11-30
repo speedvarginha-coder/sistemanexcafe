@@ -45,6 +45,62 @@
     setTimeout(() => URL.revokeObjectURL(url), 60000);
   }
 
+  // Entrega direta ao servidor local: o arquivo vai para uma pasta no disco do caixa,
+  // sem passar pelo Google Drive (gravar la levava 25 a 40 s por arquivo pequeno).
+  // A ponte em mundo isolado (bridge.js) leva o pedido ao service worker (bg.js), que faz o POST.
+  let pedidoSeq = 0;
+  const pedidos = new Map();
+
+  if (typeof window.addEventListener === "function") {
+    window.addEventListener("message", evento => {
+      const dado = evento.data;
+      if (evento.source !== window || !dado || dado.__nexcafe !== "ingest-result") return;
+      const responder = pedidos.get(dado.id);
+      if (responder) { pedidos.delete(dado.id); responder(dado); }
+    });
+  }
+
+  function base64(blob) {
+    return new Promise((resolve, reject) => {
+      const leitor = new FileReader();
+      leitor.onload = () => resolve(String(leitor.result).split(",")[1] || "");
+      leitor.onerror = () => reject(leitor.error);
+      leitor.readAsDataURL(blob);
+    });
+  }
+
+  async function enviarAoServidor(blob, nome) {
+    // Sem a ponte (teste, extensao antiga) ou arquivo enorme: cai no download antigo.
+    const temPonte = typeof window.postMessage === "function" && typeof window.addEventListener === "function" && typeof FileReader === "function";
+    if (!temPonte || blob.size > 30 * 1024 * 1024) return { ok: false };
+    let dados;
+    try { dados = await base64(blob); } catch { return { ok: false }; }
+    const id = `n${Date.now()}-${++pedidoSeq}`;
+    return new Promise(resolve => {
+      const relogio = setTimeout(() => { pedidos.delete(id); resolve({ ok: false, error: "tempo esgotado" }); }, 30000);
+      pedidos.set(id, resultado => { clearTimeout(relogio); resolve(resultado); });
+      window.postMessage({ __nexcafe: "ingest", id, name: nome, mime: blob.type || "", data: dados }, "*");
+    });
+  }
+
+  // Contatos novos do WhatsApp usam ID @lid e a mensagem chega sem mediaData
+  // ("Message ... not contains media"). Pede ao modelo que carregue a midia e baixa de novo.
+  async function baixarMidia(id) {
+    try {
+      return await window.WPP.chat.downloadMedia(id);
+    } catch (erro) {
+      const texto = String(erro && erro.message ? erro.message : erro);
+      if (!/not contains media/i.test(texto)) throw erro;
+      let modelo = null;
+      if (typeof window.WPP.chat.getMessageById === "function") {
+        try { modelo = await window.WPP.chat.getMessageById(id); } catch { modelo = null; }
+      }
+      if (!modelo || typeof modelo.downloadMedia !== "function") throw erro;
+      await modelo.downloadMedia({ downloadEvenIfExpensive: true, rmrReason: 1, isUserInitiated: true });
+      return await window.WPP.chat.downloadMedia(id);
+    }
+  }
+
   function nomeDoArquivo(msg) {
     const nome = String(msg.mediaData?.filename || msg.filename || "").trim();
     // Foto do WhatsApp vem sem nome de arquivo: o body carrega o base64 (comeca com /9j/, iVBOR ou data:).
@@ -113,7 +169,7 @@
 
       for (let tentativa = 1; tentativa <= 5; tentativa++) {
         try {
-          const blob = await window.WPP.chat.downloadMedia(id);
+          const blob = await baixarMidia(id);
           if (blob && blob.size > 0) {
             const tipo = await tipoReal(blob);
             if (!tipo) {
@@ -121,12 +177,24 @@
               return;
             }
             const nomeSalvo = comExtensao(nomeFinal, tipo);
+            const enviado = await enviarAoServidor(blob, nomeSalvo);
+            if (enviado.ok) {
+              console.log(`[Nexcafe] arquivo entregue na fila local: ${enviado.name || nomeSalvo} (${blob.size} bytes)`);
+              return;
+            }
+            console.warn(`[Nexcafe] servidor local indisponivel (${enviado.error || "sem resposta"}); salvando pelo Chrome: ${nomeSalvo}`);
             salvar(blob, nomeSalvo);
             console.log(`[Nexcafe] arquivo baixado: ${nomeSalvo} (${blob.size} bytes)`);
             return;
           }
         } catch (erro) {
-          if (tentativa === 5) console.warn(`[Nexcafe] nao consegui baixar ${nome}:`, erro?.message || erro);
+          const texto = String(erro && erro.message ? erro.message : erro);
+          // Sem midia no proprio WhatsApp (contato @lid): repetir nao resolve e so enche a tela de erros.
+          if (/not contains media/i.test(texto)) {
+            console.log(`[Nexcafe] documento sem midia para download automatico: ${nome}`);
+            return;
+          }
+          if (tentativa === 5) console.warn(`[Nexcafe] nao consegui baixar ${nome}:`, texto);
         }
         await espera(1000 * tentativa);
       }

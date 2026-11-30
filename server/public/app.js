@@ -153,6 +153,28 @@ $("#soundToggleBtn")?.addEventListener("click", () => {
   toast(audioEnabled ? "Alertas sonoros ativados." : "Alertas sonoros silenciados.");
 });
 
+// Versao nova do painel no servidor: recarrega sozinho quando o atendente esta parado; senao mostra o aviso.
+// Em 26/11 uma aba sem Ctrl+F5 imprimiu um PDF de 12 paginas sem o cartao de conferencia.
+let loadedPanelVersion = null;
+
+function panelIsIdle() {
+  if (document.querySelector("dialog[open]")) return false;
+  if (inboxPrintBusy.size || pendingPrintCharge) return false;
+  if (posCart.size || saleCart.size) return false;
+  const active = document.activeElement;
+  return !(active && /^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName));
+}
+
+function checkPanelVersion(version) {
+  if (!version) return;
+  if (!loadedPanelVersion) { loadedPanelVersion = version; return; }
+  if (version === loadedPanelVersion) return;
+  if (panelIsIdle()) { location.reload(); return; }
+  if ($("#panelUpdateBar")) return;
+  document.body.insertAdjacentHTML("beforeend", `<div id="panelUpdateBar" class="panelUpdateBar"><span>Painel atualizado. Ele recarrega sozinho quando você terminar o atendimento.</span><button type="button">Atualizar agora</button></div>`);
+  $("#panelUpdateBar button").addEventListener("click", () => location.reload());
+}
+
 let lastClientEndId = null;
 async function loadState() {
   if (loading) return;
@@ -191,7 +213,8 @@ async function loadState() {
       shiftBadge.title = state.cashShift ? (currentView === "cash" ? "Clique para fechar o caixa" : "Clique para ir ao caixa") : "Clique para abrir o caixa";
     }
 
-    const pendingPrints = (state.printJobs || []).filter(j => j.state === "pending" || j.state === "printing");
+    // "printing" de mais de 10 min e registro preso (um de 17/11 deixava o selo aceso o dia todo).
+    const pendingPrints = (state.printJobs || []).filter(j => j.state === "pending" || (j.state === "printing" && Date.now() + serverOffset - Date.parse(j.at) < 10 * 60000));
     const printPill = $("#printAlertPill");
     if (printPill) {
       printPill.hidden = !pendingPrints.length;
@@ -203,6 +226,7 @@ async function loadState() {
     render();
     checkPrintedForCharge();
     checkInboxNews();
+    checkPanelVersion(state.panelVersion);
     if (!printRouteLoaded) loadPrintRoute();
   } catch (cause) {
     pollDelay = Math.min(30000, pollDelay * 2);
@@ -288,13 +312,13 @@ function machineCard(machine, compact = false) {
   const active = !!session;
   const available = !active && !restoring && machine.status !== "offline" && machine.status !== "maintenance";
   const mode = session?.open ? "Tempo livre" : { prepaid: "Pago antes", postpaid: "Pagar ao sair", credit: "Saldo do cliente" }[session?.billingMode] || "";
-  const phase = machine.status === "offline" ? (active ? "Uso sem conexão" : machine.rejectedAt && Date.now() - Date.parse(machine.rejectedAt) < 60000 ? "Vínculo antigo" : "Desligada") : machine.maintenance ? "Manutenção" : restoring ? "Preparando" : active && machine.locked ? "Pausada" : active && machine.openedSessionId !== session.id ? "Liberando" : active ? "Em uso" : "Disponível";
+  const phase = machine.status === "offline" ? (active ? "Uso sem conexão" : machine.agentRefusal || (machine.rejectedAt && Date.now() - Date.parse(machine.rejectedAt) < 60000) ? "Vínculo antigo" : "Desligada") : machine.maintenance ? "Manutenção" : restoring ? "Preparando" : active && machine.locked ? "Pausada" : active && machine.openedSessionId !== session.id ? "Liberando" : active ? "Em uso" : "Disponível";
   const tone = machine.status === "offline" ? "offline" : machine.maintenance || restoring ? "maintenance" : active ? "in_use" : "free";
   const customerName = html(session?.customer || state.clients.find(c => c.id === session?.clientId)?.name || "Cliente Avulso");
   const info = active ? `${customerName} · ${mode}` : "";
   const idleTitle = machine.status === "offline" ? "Desligada" : machine.maintenance ? "Em manutenção" : restoring ? "Restaurando ambiente" : "Pronta para atendimento";
-  const rejectedRecently = machine.rejectedAt && Date.now() - Date.parse(machine.rejectedAt) < 60000;
-  const idleDetail = machine.status === "offline" ? (rejectedRecently ? "PC ativo com credencial antiga: use Vincular." : machine.mac ? `WOL disponível (${machine.mac}).` : "Aguardando agente cliente.") : machine.maintenance ? "Sessões suspensas pelo operador." : restoring ? "Executando script de limpeza..." : "1 clique nos botões rápidos para liberar.";
+  const rejectedRecently = !!machine.agentRefusal || (machine.rejectedAt && Date.now() - Date.parse(machine.rejectedAt) < 60000);
+  const idleDetail = machine.status === "offline" ? (rejectedRecently ? "PC ativo com credencial antiga: rodar o Instalar-Agente ou Vincular agente." : machine.mac ? `WOL disponível (${machine.mac}).` : "Aguardando agente cliente.") : machine.maintenance ? "Sessões suspensas pelo operador." : restoring ? "Executando script de limpeza..." : "1 clique nos botões rápidos para liberar.";
 
   const monitorIcon = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>`;
 
@@ -8817,17 +8841,24 @@ const dismissedPrintCharges = new Set();
 // Impressão lançada no cupom do caixa: jobId -> chave do item no cupom. A venda finalizada vincula o trabalho.
 const posPrintJobs = new Map();
 
-function schedulePrintInbox(delay = 45000) {
+// 10 s: o servidor so rele a pasta quando chega arquivo (fs.watch), entao a consulta sai do cache.
+function schedulePrintInbox(delay = 10000) {
   clearTimeout(printInboxTimer);
   printInboxTimer = setTimeout(() => { if (currentView === "print") loadPrintInbox(false); }, delay);
 }
 
+let lastInboxFilesJson = "";
+
 async function loadPrintInbox(refresh = false) {
   const list = $("#printInboxList");
   if (!list) return;
-  if (!printInboxCache.files.length) list.innerHTML = `<p class="muted" style="padding:16px;">Lendo a pasta de recebimento...</p>`;
+  if (!lastInboxFilesJson) list.innerHTML = `<p class="muted" style="padding:16px;">Lendo a pasta de recebimento...</p>`;
   try {
     const data = await api(`/api/print/inbox${refresh ? "?refresh=1" : ""}`);
+    // Consulta a cada 10 s: so redesenha se a pasta mudou, senao apagaria copias, FV e marcados que o atendente esta preenchendo.
+    const filesJson = JSON.stringify(data.files || []);
+    const mudou = refresh || filesJson !== lastInboxFilesJson;
+    lastInboxFilesJson = filesJson;
     printInboxCache = {
       folder: data.folder || "",
       files: data.files || [],
@@ -8844,13 +8875,17 @@ async function loadPrintInbox(refresh = false) {
     const autoToggle = $("#printAutoBoleto");
     if (autoToggle) autoToggle.checked = data.autoBoleto === true;
     renderPrintDaySummary(data.day);
-    renderPrintInbox();
+    if (mudou) renderPrintInbox();
     schedulePrintInbox();
   } catch (cause) {
     list.innerHTML = `<p class="muted" style="padding:16px;">${html(cause.message)}</p>`;
+    lastInboxFilesJson = ""; // a mensagem de erro substituiu a lista: a proxima leitura redesenha
     schedulePrintInbox(90000);
   }
 }
+
+// Arquivos em conferencia/impressao neste painel: a linha trava e mostra "Imprimindo".
+const inboxPrintBusy = new Set();
 
 function renderPrintInbox() {
   const list = $("#printInboxList");
@@ -8873,7 +8908,11 @@ function renderPrintInbox() {
     const size = file.bytes >= 1048576 ? `${(file.bytes / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(file.bytes / 1024))} KB`;
     const kind = ({ doc: "Word", docx: "Word", xls: "Excel", xlsx: "Excel", ppt: "PowerPoint", pptx: "PowerPoint" })[file.ext] || (file.kind === "image" ? "imagem" : "PDF");
     const chegouAgora = Number.isFinite(Date.parse(file.modifiedAt)) && nowMs - Date.parse(file.modifiedAt) < 15 * 60000;
-    const status = file.duplicateOf
+    // Contrato assinado de 4 pag levou 76 s na HP (26/11): sem aviso na linha, o atendente imprimiu por fora e saiu dobrado.
+    const ocupado = inboxPrintBusy.has(file.name);
+    const status = ocupado
+      ? `<span class="printBadge badge-warn printBusyBadge">Imprimindo</span>`
+      : file.duplicateOf
       ? `<span class="printBadge badge-idle" title="Reenvio idêntico de ${html(file.duplicateOf)}">Cópia de ${html(file.duplicateOf)}</span>`
       : file.chargedAt
       ? `<span class="printBadge badge-charged">Cobrado ${timeOnly(file.chargedAt)}</span>`
@@ -8886,7 +8925,9 @@ function renderPrintInbox() {
             : chegouAgora
               ? `<span class="printBadge badge-new">Novo</span>`
               : `<span class="printBadge badge-idle">Novo</span>`;
-    const actions = file.valid === false && !file.encrypted
+    const actions = ocupado
+      ? `<span class="printBusyNote">Aguarde a folha sair. Não imprima por outro lugar.</span>`
+      : file.valid === false && !file.encrypted
       ? `<span class="printBadge badge-warn" title="${html(file.problem || "")}">Não imprimível</span>`
       : `<div class="printInboxActions">
           <input class="printSelect" type="checkbox" title="Marcar para impressão em lote" aria-label="Selecionar ${html(file.name)}">
@@ -8899,6 +8940,7 @@ function renderPrintInbox() {
           <button type="button" class="printSpecialBtn" data-print-file="${html(file.name)}" data-print-mode="special" title="Especial (papel foto / bandeja colorida)">Especial</button>
           <button type="button" class="printChooseBtn" data-print-file="${html(file.name)}" data-print-mode="choose" title="Abrir janela de impressão do Windows">Escolher</button>
           ${!file.duplicateOf && file.printedAt && !file.chargedAt ? `<button type="button" class="printChargeBtn primary" data-print-charge="${html(file.jobId)}" title="Lançar valor no caixa / cupom">Cobrar</button>` : ""}
+          ${!file.duplicateOf && !file.printedAt ? `<button type="button" class="printManualBtn" data-print-manual="${html(file.name)}" title="Já imprimiu por fora (Word, Chrome)? Informe as folhas e cobre">Lançar</button>` : ""}
         </div>`;
     return `<tr>
       <td>
@@ -8950,7 +8992,7 @@ function renderPrintDaySummary(day) {
     <span><strong>${day.pagesColor}</strong> cor</span>
     <span>impresso: <strong>${currency(day.amountCents)}</strong></span>
     <span>cobrado: <strong>${currency(day.chargedCents)}</strong></span>
-    ${day.missingJobs ? `<span class="printDayWarn"><strong>${day.missingJobs}</strong> sem cobrança (${currency(day.missingCents)})</span>` : ""}`;
+    ${day.missingJobs ? `<button type="button" class="printDayWarn printDayWarnBtn" data-open-unbilled title="Ver e resolver as impressões sem cobrança dos últimos 7 dias"><strong>${day.missingJobs}</strong> sem cobrança (${currency(day.missingCents)})</button>` : ""}`;
 }
 
 // Cartao de conferencia de paginas: o atendente ve cada folha do PDF, marca o que
@@ -9018,8 +9060,6 @@ $("#faturaPreviewCancel")?.addEventListener("click", () => closeFaturaPreview("c
 $("#faturaPreviewClose")?.addEventListener("click", () => closeFaturaPreview("cancel"));
 $("#faturaPreviewDialog")?.addEventListener("close", () => { if (faturaPreviewResolve) closeFaturaPreview("cancel"); });
 
-const inboxPrintBusy = new Set();
-
 async function printInboxFile(name, mode, reprint, password, copies, duplex, escolha) {
   // PDF com senha: pede a senha ANTES da conferencia — o cartao mostra as folhas da copia aberta.
   if (!password && !reprint && (mode === "bw" || mode === "color")) {
@@ -9048,6 +9088,14 @@ async function printInboxFile(name, mode, reprint, password, copies, duplex, esc
         if (escolhaCartao.acao === "full") return printInboxFile(name, mode, false, password, qty, duplex === true, { fullDoc: true });
         return; // atendente cancelou: nenhuma folha gasta.
       }
+      // Sem miniaturas (mais de 30 pag ou falha na leitura): nunca imprime sem o atendente autorizar.
+      // Em 26/11 um exame de 12 pag saiu inteiro direto, sem conferencia.
+      const total = (fatura && fatura.totalPages) || cached.pages || 0;
+      const folhas = total * qty;
+      const unit = mode === "color" ? printInboxCache.colorCents : printInboxCache.blackCents;
+      const ok = confirm(`"${name}" tem ${total || "várias"} páginas${qty > 1 ? ` × ${qty} cópias` : ""}${total ? ` = ${folhas} folhas, ${currency(folhas * unit)}` : ""}.\n\nNão foi possível mostrar as miniaturas.\nImprimir o documento INTEIRO?`);
+      if (!ok) return toast("Impressão cancelada. Nenhuma folha gasta.");
+      return printInboxFile(name, mode, false, password, qty, duplex === true, { fullDoc: true });
     }
   }
   // Fatura de operadora e afins: o PDF chega com senha, o cliente sabe qual e.
@@ -9066,7 +9114,7 @@ async function printInboxFile(name, mode, reprint, password, copies, duplex, esc
     const seguir = confirm("A janela do Windows NÃO registra o lançamento no caixa.\n\nPara cópias, use o campo \"Cópias\" da linha com o botão P&B: imprime 2 e abre a cobrança sozinho.\n\nContinuar com a janela do Windows mesmo assim?");
     if (!seguir) return toast("Cancelado. Para cópias, use o campo \"Cópias\" com o botão P&B.");
   }
-  toast(mode === "choose" ? "Abrindo a janela de impressão do Windows..." : frenteVerso ? "Enviando para a impressora (frente e verso)..." : quantity > 1 ? `Enviando ${quantity} cópias para a impressora...` : "Enviando para a impressora...");
+  toast(mode === "choose" ? "Abrindo a janela de impressão do Windows..." : frenteVerso ? "Enviando para a impressora (frente e verso)..." : quantity > 1 ? `Enviando ${quantity} cópias para a impressora... aguarde a folha sair, não imprima de novo.` : "Enviando para a impressora... aguarde a folha sair, não imprima de novo.");
   try {
     const result = await api("/api/print/inbox/print", { name, mode, reprint: reprint === true, copies: quantity, duplex: frenteVerso, ...(password ? { password } : {}), ...(opt.printPages ? { printPages: opt.printPages } : {}), ...(opt.fullDoc ? { fullDoc: true } : {}) });
     if (result.opened) {
@@ -9074,23 +9122,7 @@ async function printInboxFile(name, mode, reprint, password, copies, duplex, esc
       const resposta = prompt("O arquivo abriu na janela do Windows.\n\nQuantas folhas saíram na impressora?\n(O lançamento abre com esse número — cancele se nada saiu.)");
       if (resposta === null) return toast("Nada registrado. Se saiu folha, registre pelo botão Cobrar da linha.");
       const folhas = Math.max(1, Math.min(500, parseInt(resposta, 10) || 1));
-      try {
-        const manual = await api("/api/print/inbox/manual", { name, sheets: folhas, mode: "bw" });
-        pendingPrintCharge = {
-          jobId: manual.jobId,
-          jobIds: [manual.jobId],
-          name: manual.name,
-          pages: manual.pages,
-          color: manual.color,
-          noColor: manual.noColor,
-          amountCents: manual.amountCents,
-          unitCents: manual.unitCents,
-          printer: manual.printer
-        };
-        openPrintChargeDialog(pendingPrintCharge);
-        toast("Lançamento aberto: confira o valor pelas folhas que saíram.");
-      } catch (cause) { toast(cause.message); }
-      return;
+      return lancarImpressaoManual(name, folhas, "bw", "janela");
     }
     if (result.printPages) toast(`Fatura: saiu só a folha do pagamento (pág. ${result.printPages.join(", ")} de ${result.totalPages}).`);
     const cached = printInboxCache.files.find(file => file.name === name);
@@ -9119,6 +9151,91 @@ async function printInboxFile(name, mode, reprint, password, copies, duplex, esc
   }
 }
 
+// Impressoes sem cobranca (7 dias): cobrar agora, dar baixa como ja cobrado no caixa, ou cortesia/erro.
+// Em 26/11 eram 38 (R$ 73), a maioria cobrada no cupom sem ligar ao trabalho.
+function unbilledDialog() {
+  let dialog = $("#unbilledDialog");
+  if (dialog) return dialog;
+  document.body.insertAdjacentHTML("beforeend", `<dialog id="unbilledDialog" class="saleDialog unbilledDialog"><div class="modalHead"><div><h2>Impressões sem cobrança</h2><p>Últimos 7 dias. Resolva cada uma: cobrar agora, já cobrada no caixa, ou cortesia/erro.</p></div><button type="button" class="iconButton closeBtn" data-close-unbilled title="Fechar (Esc)">&#215;</button></div><div id="unbilledList" class="unbilledList"></div></dialog>`);
+  return $("#unbilledDialog");
+}
+
+let unbilledJobs = [];
+
+async function openUnbilledDialog() {
+  const dialog = unbilledDialog();
+  const list = $("#unbilledList");
+  list.innerHTML = `<p class="muted">Carregando...</p>`;
+  if (!dialog.open) dialog.showModal();
+  try {
+    unbilledJobs = (await api("/api/print/unbilled")).jobs || [];
+  } catch (cause) { list.innerHTML = `<p class="muted">${html(cause.message)}</p>`; return; }
+  if (!unbilledJobs.length) { list.innerHTML = `<p class="muted">Nada pendente. Tudo cobrado ou resolvido.</p>`; return; }
+  list.innerHTML = `<table class="dataTable unbilledTable"><thead><tr><th>Quando</th><th>Arquivo</th><th>Pág.</th><th>Valor</th><th></th></tr></thead><tbody>${unbilledJobs.map(job => `<tr>
+      <td class="nowrap">${dateTime(job.at)}</td>
+      <td class="unbilledName" title="${html(job.fileName)}">${job.auto ? `<span class="printBadge badge-idle">auto</span> ` : ""}${html(job.fileName || "Impressão")}</td>
+      <td>${job.pages}</td>
+      <td class="nowrap">${currency(job.amountCents)}</td>
+      <td class="unbilledActions"><button type="button" class="primary" data-unbilled-charge="${html(job.id)}">Cobrar</button><button type="button" data-unbilled-settle="cobrado" data-job="${html(job.id)}" title="Já foi cobrada no cupom/Nova Venda">Já cobrado</button><button type="button" data-unbilled-settle="cortesia" data-job="${html(job.id)}" title="Cortesia, teste ou erro de impressão">Cortesia</button></td>
+    </tr>`).join("")}</tbody></table>`;
+}
+
+async function settleUnbilled(jobId, reason) {
+  try {
+    await api("/api/print/settle", { jobId, reason });
+    toast(reason === "cobrado" ? "Baixa feita: já cobrado no caixa." : "Baixa feita: cortesia/erro.");
+    await openUnbilledDialog();
+    if (currentView === "print") loadPrintInbox(true);
+  } catch (cause) { toast(cause.message); }
+}
+
+document.addEventListener("click", event => {
+  if (event.target.closest("[data-open-unbilled]")) { openUnbilledDialog(); return; }
+  if (event.target.closest("[data-close-unbilled]")) { $("#unbilledDialog")?.close(); return; }
+  const settle = event.target.closest("[data-unbilled-settle]");
+  if (settle) { settleUnbilled(settle.dataset.job, settle.dataset.unbilledSettle); return; }
+  const cobrar = event.target.closest("[data-unbilled-charge]");
+  if (cobrar) {
+    const job = unbilledJobs.find(row => row.id === cobrar.dataset.unbilledCharge);
+    if (!job) return;
+    $("#unbilledDialog")?.close();
+    pendingPrintCharge = { jobId: job.id, jobIds: [job.id], name: job.fileName || "Impressão", pages: job.pages, color: job.color, noColor: job.noColor, amountCents: job.amountCents, unitCents: Math.round(job.amountCents / (job.pages || 1)), printer: job.printer };
+    openPrintChargeDialog(pendingPrintCharge);
+  }
+});
+
+// Folhas que sairam sem o painel imprimir (janela do Windows ou arquivo aberto e impresso por fora):
+// registra o trabalho ligado ao arquivo e abre a cobranca.
+async function lancarImpressaoManual(name, folhas, mode, origem) {
+  try {
+    const manual = await api("/api/print/inbox/manual", { name, sheets: folhas, mode, origem });
+    pendingPrintCharge = {
+      jobId: manual.jobId,
+      jobIds: [manual.jobId],
+      name: manual.name,
+      pages: manual.pages,
+      color: manual.color,
+      noColor: manual.noColor,
+      amountCents: manual.amountCents,
+      unitCents: manual.unitCents,
+      printer: manual.printer
+    };
+    openPrintChargeDialog(pendingPrintCharge);
+    toast("Lançamento aberto: confira o valor pelas folhas que saíram.");
+    loadPrintInbox(true);
+  } catch (cause) { toast(cause.message); }
+}
+
+// Botao "Lançar" da linha: arquivo baixado e impresso por fora (ex.: Word aberto no computador).
+async function lancarArquivoImpressoFora(name) {
+  const file = printInboxCache.files.find(row => row.name === name);
+  const resposta = prompt(`Quantas folhas saíram de "${name}"?`, String(file?.pages || 1));
+  if (resposta === null) return;
+  const folhas = Math.max(1, Math.min(500, parseInt(resposta, 10) || 1));
+  const colorida = confirm(`Saiu COLORIDA?\n\nOK = colorida (${currency(printInboxCache.colorCents)}/folha)\nCancelar = preto e branco (${currency(printInboxCache.blackCents)}/folha)`);
+  return lancarImpressaoManual(name, folhas, colorida ? "color" : "bw", "fora");
+}
+
 // Lote: imprime todos os marcados de uma vez e abre um cartao unico com o total.
 async function printInboxBatch() {
   const rows = [...document.querySelectorAll("#printInboxList tr")].filter(row => row.querySelector(".printSelect:checked"));
@@ -9129,6 +9246,9 @@ async function printInboxBatch() {
     duplex: row.querySelector(".printDuplex")?.classList.contains("active") === true
   })).filter(item => item.name);
   if (!items.length) return toast("Nada para imprimir.");
+  // Lote nao passa pela conferencia de paginas: o atendente autoriza o total de folhas antes de gastar papel.
+  const folhas = items.reduce((sum, item) => sum + (printInboxCache.files.find(file => file.name === item.name)?.pages || 1) * item.copies, 0);
+  if (!confirm(`Imprimir ${items.length} arquivo(s) em P&B = até ${folhas} folhas, ${currency(folhas * printInboxCache.blackCents)}?\n\nConfira: documento com várias páginas sai INTEIRO (fatura sai só a folha do boleto).`)) return toast("Impressão cancelada. Nenhuma folha gasta.");
   toast(`Enviando ${items.length} arquivo(s) para a impressora...`);
   try {
     const result = await api("/api/print/inbox/print-batch", { mode: "bw", items });
@@ -9369,6 +9489,9 @@ document.addEventListener("click", event => {
   const duplexToggle = event.target.closest(".printDuplex");
   if (duplexToggle) { duplexToggle.classList.toggle("active"); return; }
 
+  const manualButton = event.target.closest("[data-print-manual]");
+  if (manualButton) { lancarArquivoImpressoFora(manualButton.dataset.printManual); return; }
+
   const chargeButton = event.target.closest("[data-print-charge]");
   if (chargeButton) {
     const file = printInboxCache.files.find(row => row.jobId === chargeButton.dataset.printCharge);
@@ -9397,7 +9520,8 @@ document.addEventListener("click", event => {
     const nome = printButton.dataset.printFile;
     if (inboxPrintBusy.has(nome)) return toast("Este arquivo já está sendo conferido/impresso. Aguarde terminar.");
     inboxPrintBusy.add(nome);
-    printInboxFile(nome, printButton.dataset.printMode, false, null, copies, duplex).finally(() => inboxPrintBusy.delete(nome));
+    renderPrintInbox();
+    printInboxFile(nome, printButton.dataset.printMode, false, null, copies, duplex).finally(() => { inboxPrintBusy.delete(nome); renderPrintInbox(); });
     return;
   }
 
@@ -9406,7 +9530,11 @@ document.addEventListener("click", event => {
   if (nupButton) {
     const cell = nupButton.closest(".printInboxActions");
     const copies = parseInt(cell?.querySelector(".printCopies")?.value, 10) || 1;
-    printInboxNup(nupButton.dataset.nupFile, copies);
+    const nome = nupButton.dataset.nupFile;
+    if (inboxPrintBusy.has(nome)) return toast("Este arquivo já está sendo impresso. Aguarde terminar.");
+    inboxPrintBusy.add(nome);
+    renderPrintInbox();
+    printInboxNup(nome, copies).finally(() => { inboxPrintBusy.delete(nome); renderPrintInbox(); });
     return;
   }
 });
@@ -9547,7 +9675,7 @@ function checkPrintedForCharge() {
   if (!state || !Array.isArray(state.printJobs)) return;
   const nowMs = Date.now() + serverOffset;
   for (const job of state.printJobs) {
-    if (job.source !== "counter" || job.state !== "printed" || job.chargeId) continue;
+    if (job.source !== "counter" || job.state !== "printed" || job.chargeId || job.settledAt) continue;
     if (dismissedPrintCharges.has(job.id) || pendingPrintCharge?.jobId === job.id) continue;
     if (posPrintJobs.has(job.id)) continue;
     const printedAt = Date.parse(job.printedAt || job.at);

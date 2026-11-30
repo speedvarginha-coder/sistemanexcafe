@@ -22,3 +22,46 @@ test("fim de linha: arquivo versionado em CRLF nao foi regravado em LF", (t) => 
   const flipped = out.split("\n").filter(line => /^i\/crlf\s+w\/lf\s/.test(line)).map(line => line.split("\t")[1]);
   assert.deepEqual(flipped, [], `Converta de volta para CRLF: ${flipped.join(", ")}`);
 });
+
+test("painel: arquivo em impressao mostra Imprimindo e some com os botoes (26/11, contrato saiu dobrado)", () => {
+  const vm = require("node:vm");
+  const js = fs.readFileSync(path.join(__dirname, "..", "server", "public", "app.js"), "utf8");
+  const fn = js.match(/function renderPrintInbox\(\) \{[\s\S]*?\n\}\n/)[0];
+  const list = { innerHTML: "" };
+  const ctx = {
+    inboxPrintBusy: new Set(["contrato.pdf"]),
+    printInboxCache: { files: [
+      { name: "contrato.pdf", kind: "pdf", pages: 4, bytes: 2000, modifiedAt: new Date().toISOString() },
+      { name: "boleto.pdf", kind: "pdf", pages: 1, bytes: 2000, modifiedAt: new Date().toISOString() }
+    ] },
+    $: sel => (sel === "#printInboxList" ? list : sel === "#printInboxOnlyNew" ? { checked: true } : null),
+    updatePrintBatchBtn() { }, serverOffset: 0, posPrintJobs: new Set(),
+    html: s => String(s), timeOnly: () => "10:15", dateTime: () => ""
+  };
+  vm.runInNewContext(fn + "renderPrintInbox();", ctx);
+  const [contrato, boleto] = list.innerHTML.split("<tbody>")[1].split("<tr>").slice(1);
+  assert.match(contrato, /printBusyBadge">Imprimindo</);
+  assert.doesNotMatch(contrato, /data-print-file/);
+  assert.match(boleto, /data-print-mode="bw"/);
+});
+
+test("painel: PDF de varias paginas sem miniaturas so imprime com autorizacao (26/11, exame de 12 pag saiu direto)", async () => {
+  const vm = require("node:vm");
+  const js = fs.readFileSync(path.join(__dirname, "..", "server", "public", "app.js"), "utf8");
+  const fn = js.match(/async function printInboxFile\([\s\S]*?\n\}\n/)[0];
+  const run = async resposta => {
+    const chamadas = [];
+    const ctx = {
+      printInboxCache: { files: [{ name: "exame.pdf", kind: "pdf", pages: 12 }], blackCents: 100, colorCents: 200 },
+      api: async (url, body) => { chamadas.push({ url, body }); return url.endsWith("fatura-preview") ? { ok: true, fatura: false, totalPages: 12 } : { jobId: "j1", pages: 12 }; },
+      confirm: () => resposta, prompt: () => null, toast() { }, currency: c => `R$ ${(c / 100).toFixed(2)}`,
+      openFaturaPreview: async () => ({ acao: "cancel" }), renderPrintInbox() { }, openPrintChargeDialog() { }
+    };
+    vm.runInNewContext(fn + "this.go = printInboxFile;", ctx);
+    await ctx.go("exame.pdf", "bw", false, null, 1, false);
+    return chamadas.filter(c => c.url === "/api/print/inbox/print");
+  };
+  assert.equal((await run(false)).length, 0);
+  const [impresso] = await run(true);
+  assert.equal(impresso.body.fullDoc, true);
+});

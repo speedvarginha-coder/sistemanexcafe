@@ -1,9 +1,22 @@
 {
   "manifest_version": 3,
   "name": "Nexcafe - Baixar PDFs e fotos do WhatsApp",
-  "version": "1.2.0",
-  "description": "Baixa automaticamente PDFs e imagens (JPEG, PNG, WebP) recebidos em conversas individuais do WhatsApp Web, para a fila de impressao do Nexcafe.",
+  "version": "1.3.2",
+  "description": "Entrega automaticamente PDFs e imagens (JPEG, PNG, WebP) recebidos em conversas individuais do WhatsApp Web na fila de impressao do Nexcafe, local ou na rede do balcao.",
+  "background": {
+    "service_worker": "bg.js"
+  },
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://192.168.1.14/*",
+    "http://desktop-haa6jtv/*"
+  ],
   "content_scripts": [
+    {
+      "matches": ["https://web.whatsapp.com/*"],
+      "js": ["bridge.js"],
+      "run_at": "document_start"
+    },
     {
       "matches": ["https://web.whatsapp.com/*"],
       "js": ["content.js"],

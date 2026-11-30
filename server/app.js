@@ -317,7 +317,7 @@ function defaults() {
 
 }
 
-function normalize(db) {
+function normalize(db, dataDir) {
 
   const empty = defaults();
 
@@ -443,29 +443,100 @@ function normalize(db) {
 
   for (const item of db.expenses) if (item.legacy && /^Despesas Fixas/.test(item.category) && /aluguel/i.test(item.description)) item.category = "Aluguel";
 
+  // Ao abrir o servidor nada esta imprimindo: "printing" que sobrou (um de 17/11 acendia "1 impressao no caixa" para sempre)
+  // vira "interrupted". Nao e "failed" de proposito: a automatica continua tratando como ja saido e nao reimprime sozinha.
+  for (const job of db.printJobs || []) if (job.state === "printing") Object.assign(job, { state: "interrupted", error: job.error || "Interrompida: servidor reiniciado durante a impressao" });
+
   return db;
+
+}
+
+// Versao do painel = data de alteracao dos arquivos publicos. Aba sem Ctrl+F5 imprimiu sem conferencia em 26/11.
+function panelVersion() {
+  return ["app.js", "styles.css", "index.html"].map(file => {
+    try { return Math.round(fs.statSync(path.join(__dirname, "public", file)).mtimeMs); } catch { return 0; }
+  }).join(".");
+}
+
+// Traduz o erro do execFile em mensagem para o cliente final. O "Command failed: powershell.exe -NoProfile..."
+// nao diz nada ao atendente nem ao cliente (27/11: impressao da estacao caiu com esse texto cru).
+function printScriptError(error) {
+
+  const code = String(error?.code || "");
+
+  if (/ERR_CHILD_PROCESS_STDIO_MAXBUFFER/i.test(code)) return "O documento gerou saida demais na conferencia; tente imprimir de novo";
+
+  if (/ERR_CHILD_PROCESS_STDIO_TIMEOUT|ETIMEDOUT/i.test(code)) return "A impressora nao terminou o trabalho a tempo. Confira a fila de impressao do caixa (papel, tampa, tinta) e tente de novo";
+
+  return error?.message ? label(error.message, 200) : "Resposta invalida do script de impressao";
 
 }
 
 // Executa server/print-pdf.ps1 no computador do caixa e devolve o JSON que ele imprime.
 
-function runPrintScript(args, timeout = 240000, maxBuffer = 1024 * 1024) {
+function runPrintScript(args, timeout = 240000, maxBuffer = 4 * 1024 * 1024) {
 
   const script = path.join(__dirname, "print-pdf.ps1");
 
   return new Promise(resolve => {
 
-    execFile("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, ...args], { timeout, windowsHide: true, maxBuffer }, (error, stdout) => {
+    execFile("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, ...args], { timeout, windowsHide: true, maxBuffer, killSignal: "SIGKILL" }, (error, stdout) => {
 
+      // O script imprime um unico JSON no fim e sai; se o Buffer encher a linha chega cortada e nao vira JSON:
+      // nesse caso vale a mensagem do erro, nunca um "resposta invalida" que esconde a causa.
       const line = String(stdout || "").trim().split(/\r?\n/).pop();
 
-      try { return resolve(JSON.parse(line)); } catch { }
+      try { const parsed = JSON.parse(line); if (parsed && typeof parsed === "object") return resolve(parsed); } catch { }
 
-      resolve({ ok: false, error: error ? error.message : "Resposta invalida do script de impressao" });
+      resolve({ ok: false, error: error ? printScriptError(error) : "Resposta invalida do script de impressao" });
 
     });
 
   });
+
+}
+
+// Impressora configurada no painel mas que nao existe no computador do caixa (nome trocado, driver reinstalado):
+// avisa antes, com nome certo, em vez de falhar no script com "Impressora indisponivel".
+function printerMissing(printer) {
+
+  return defaultPrintRunner.list().then(list => (list && list.ok && Array.isArray(list.printers) ? !list.printers.includes(printer) : false)).catch(() => false);
+
+}
+
+// Fila unica de impressao (balcao, automatica e estacoes na mesma impressora).
+// Rede de seguranca: o execFile ja encerra o script no tempo limite, mas se o processo filho nao morrer
+// (driver preso) o run() nunca resolve e TODA impressao fica esperando para sempre. O vigilante devolve
+// o controle a fila depois do prazo, para a proxima impressao nao depender do trabalho enroscado.
+let printQueue = Promise.resolve();
+
+const runningPrints = new Set();
+
+function enqueuePrint(run, timeout = 240000) {
+
+  const job = printQueue.then(run, run);
+
+  printQueue = job.catch(() => {});
+
+  runningPrints.add(job);
+
+  const guard = setTimeout(() => {
+
+    if (!runningPrints.has(job)) return;
+
+    runningPrints.delete(job);
+
+    console.error("Fila de impressao liberada a forca: o trabalho passou do tempo sem responder");
+
+  }, timeout + 60000);
+
+  if (guard.unref) guard.unref();
+
+  const done = () => { clearTimeout(guard); runningPrints.delete(job); };
+
+  job.then(done, done);
+
+  return job;
 
 }
 
@@ -492,7 +563,13 @@ function runPdfTool(args, timeout = 60000) {
 
 // Pasta onde o WhatsApp e os sites salvam o que o cliente mandou imprimir.
 // O atendente imprime daqui pelo painel, sem abrir o Chrome e sem Ctrl+P.
-const PRINT_INBOX_DIR = process.env.LHM_PRINT_INBOX || "L:\\Meu Drive\\Rotina Diaria\\Recebimento de Arquivos";
+// Local de proposito: gravar/ler no Drive virtual levava 25 a 40 s por arquivo pequeno
+// (o Drive reidratava da nuvem a cada leitura) e travava a fila de impressao.
+const PRINT_INBOX_DIR = process.env.LHM_PRINT_INBOX || "D:\\Nexcafe\\Recebimento de Arquivos";
+
+// Copia de historico no Drive, feita em segundo plano depois que o arquivo ja esta local.
+// Nunca fica no caminho critico do download nem da impressao.
+const PRINT_HISTORY_DIR = process.env.LHM_PRINT_HISTORY || "L:\\Meu Drive\\Rotina Diaria\\Recebimento de Arquivos";
 
 // Word/Excel/PowerPoint viram PDF no script de impressao (Office instalado no caixa).
 const PRINT_OFFICE_EXTS = [".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx"];
@@ -686,7 +763,7 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
     if (db.version !== 2) fs.copyFileSync(dbPath, `${dbPath}.antes-v2-${Date.now()}.bak`);
 
-    normalize(db);
+    normalize(db, dataDir);
 
     if (restored) event("sistema", "Banco restaurado de backup", `${path.basename(restored.file)}; ilegivel: ${path.basename(restored.kept)}`);
 
@@ -1212,11 +1289,11 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
   }
 
-  async function readBody(req) {
+  async function readBody(req, limit = 1500000) {
 
     let raw = "";
 
-    for await (const chunk of req) { raw += chunk; if (raw.length > 1500000) throw err(413, "Requisicao muito grande"); }
+    for await (const chunk of req) { raw += chunk; if (raw.length > limit) throw err(413, "Requisicao muito grande"); }
 
     if (!raw) return {};
 
@@ -1227,6 +1304,15 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
   }
 
   function loopback(req) { return ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress); }
+
+  // Recebimento de arquivos pela rede do balcao (192.168.x, 10.x, 172.16-31.x). Fora disso, so loopback.
+  function privateAddress(req) {
+    const ip = String(req.socket.remoteAddress || "").replace(/^::ffff:/, "");
+    if (["127.0.0.1", "::1"].includes(ip)) return true;
+    if (/^10\./.test(ip) || /^192\.168\./.test(ip)) return true;
+    const faixa = ip.match(/^172\.(\d+)\./);
+    return Boolean(faixa) && Number(faixa[1]) >= 16 && Number(faixa[1]) <= 31;
+  }
 
   function operator(req) {
 
@@ -1246,6 +1332,9 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
   function admin(user) { if (user.role !== "admin") throw err(403, "Acesso exclusivo do administrador"); }
 
+  // Recusas por estacao (so em memoria): 3 seguidas indicam credencial perdida, nao PC desligado.
+  const agentRefusals = new Map();
+
   function agent(req, item) {
 
     const token = req.headers.authorization?.match(/^Bearer (.+)$/)?.[1];
@@ -1256,9 +1345,25 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
       if (token) item.rejectedAt = now();
 
+      // Recusa em sequencia = a estacao perdeu a vinculacao (reinstalacao sem rodar o enroll). Fica no painel
+      // com instrucao, e o "Vincular agente" limpa o estado para a estacao se vincular sozinha.
+      if (token) {
+        const tries = (agentRefusals.get(item.id) || { count: 0, at: Date.now() });
+        if (Date.now() - tries.at > 10 * 60000) tries.count = 0;
+        tries.count++; tries.at = Date.now();
+        agentRefusals.set(item.id, tries);
+        if (tries.count === 3) {
+          item.agentRefusal = { at: now(), hint: "Estacao recusada 3 vezes: rode o Instalar-Agente (ou use Mais acoes > Vincular agente) nesta estacao." };
+          event(item.id, "Estacao recusada pelo servidor", "Credencial da estacao nao confere. Reinstale o agente ou use Vincular agente.", "servidor");
+          save();
+        }
+      }
+
       throw err(401, "Agente nao autorizado");
 
     }
+
+    if (item.agentRefusal) { delete item.agentRefusal; save(); }
 
   }
 
@@ -1379,6 +1484,9 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
       printers: user.role === "admin" ? db.printerShares : [],
 
       printJobs: db.printJobs.slice(0, 20),
+
+      // Muda quando app.js/styles.css/index.html do painel mudam: a aba aberta avisa e se atualiza.
+      panelVersion: panelVersion(),
 
       inboxNews: inboxWatch.news.slice(0, 10),
 
@@ -2542,14 +2650,117 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
   const proofsDir = path.join(dataDir, "provas");
 
-  let printQueue = Promise.resolve();
-
   let favoritesCache = null;
 
   let localPrinters = { at: 0, list: [] };
 
   // A leitura da pasta abre cada PDF para contar paginas (~14 s com 200 arquivos): guarda o resultado.
   let inboxCache = { at: 0, folder: "", data: null };
+
+  // Duplicatas: o mesmo arquivo baixado nas duas maquinas ou baixado de novo a mao.
+  // Guarda o hash dos recebidos recentes; a segunda copia vai para a subpasta _duplicados (nada e apagado).
+  const recentInboxHashes = new Map();
+  const INBOX_DUPLICATE_WINDOW = 24 * 60 * 60000;
+  const INBOX_DUPLICATE_DIR = "_duplicados";
+
+  function rememberInboxHash(hash, name, bytes) {
+    recentInboxHashes.set(hash, { name, bytes, at: Date.now() });
+    if (recentInboxHashes.size > 1000) {
+      const cutoff = Date.now() - 24 * 3600000;
+      for (const [key, value] of recentInboxHashes) if (value.at < cutoff) recentInboxHashes.delete(key);
+    }
+  }
+
+  async function quarantineInboxFile(full, name, reason, originName) {
+    // O original ainda esta na fila com o mesmo tamanho: a copia nao tem valor nenhum,
+    // entao sai na hora em vez de ficar 7 dias na quarentena ocupando espaco.
+    if (originName && originName !== name) {
+      const [twin, copy] = await Promise.all([
+        fs.promises.stat(inboxPath(originName)).catch(() => null),
+        fs.promises.stat(full).catch(() => null)
+      ]);
+      if (twin?.isFile() && copy?.isFile() && twin.size === copy.size) {
+        try {
+          await fs.promises.unlink(full);
+          event("balcao", "Arquivo duplicado descartado", `${name}${reason ? ` (${reason})` : ""}`, "duplicado");
+          inboxRevision++;
+          inboxCache.at = 0;
+          save();
+          return true;
+        } catch (cause) {
+          console.warn("Nao consegui descartar a copia duplicada:", cause.message);
+        }
+      }
+    }
+    const destDir = path.join(inboxFolder(), INBOX_DUPLICATE_DIR);
+    try {
+      await fs.promises.mkdir(destDir, { recursive: true });
+      const parsed = path.parse(name);
+      let dest = path.join(destDir, name);
+      for (let n = 1; fs.existsSync(dest); n++) dest = path.join(destDir, `${parsed.name} (${n})${parsed.ext}`);
+      await fs.promises.rename(full, dest);
+      event("balcao", "Arquivo duplicado ignorado", `${name}${reason ? ` (${reason})` : ""}`, "duplicado");
+      inboxRevision++;
+      inboxCache.at = 0;
+      save();
+      return true;
+    } catch (cause) {
+      console.warn("Nao consegui separar o arquivo duplicado:", cause.message);
+      return false;
+    }
+  }
+
+  // Copia manual do WhatsApp ("WhatsApp Image...") ou arquivo baixado a mao sem o prefixo do cliente
+  // ("Paginas.pdf" quando o servidor ja tem "Milene - Paginas.pdf").
+  // Testes e arquivos de outros setores nao entram: so mexe quando o nome casa com um recebido recente.
+  async function isDuplicateArrival(name) {
+    const manualWhats = /^WhatsApp (Image|Document|Video|Audio|Sticker)/i.test(name);
+    const lower = name.toLowerCase();
+    if (!manualWhats) {
+      let possible = false;
+      for (const prior of recentInboxHashes.values()) {
+        if (prior.name.toLowerCase().endsWith(` - ${lower}`)) { possible = true; break; }
+      }
+      if (!possible) return false;
+    }
+    const full = inboxPath(name);
+    let stat = await fs.promises.stat(full).catch(() => null);
+    if (!stat?.isFile() || !stat.size) return false;
+    // O Chrome ainda pode estar gravando: espera o tamanho parar de crescer.
+    for (let i = 0; i < 3; i++) {
+      await new Promise(resolve => setTimeout(resolve, 700));
+      const next = await fs.promises.stat(full).catch(() => null);
+      if (!next || !next.isFile()) return false;
+      if (next.size === stat.size) break;
+      stat = next;
+    }
+    const hash = await getFileSha256(full);
+    if (!hash) return false;
+    const prior = recentInboxHashes.get(hash);
+    if (prior && prior.name !== name && prior.bytes === stat.size && Date.now() - prior.at < INBOX_DUPLICATE_WINDOW) {
+      const sameClientCopy = prior.name.toLowerCase().endsWith(` - ${lower}`);
+      if (manualWhats || sameClientCopy) return quarantineInboxFile(full, name, `mesmo conteudo de ${prior.name}`, prior.name);
+    }
+    rememberInboxHash(hash, name, stat.size);
+    return false;
+  }
+
+  // Ao subir, aprende o hash dos arquivos recebidos nas ultimas 2 horas (para pegar a copia manual
+  // que chegar depois de um reinicio do servidor).
+  async function seedInboxHashes() {
+    try {
+      const folder = inboxFolder();
+      const cutoff = Date.now() - 24 * 3600000;
+      for (const entry of await fs.promises.readdir(folder, { withFileTypes: true })) {
+        if (!entry.isFile()) continue;
+        const full = path.join(folder, entry.name);
+        const stat = await fs.promises.stat(full).catch(() => null);
+        if (!stat?.isFile() || stat.mtimeMs < cutoff) continue;
+        const hash = await getFileSha256(full);
+        if (hash) rememberInboxHash(hash, entry.name, stat.size);
+      }
+    } catch { }
+  }
 
   function inboxFolder() { return db.settings.printInboxDir || PRINT_INBOX_DIR; }
 
@@ -2597,6 +2808,7 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
   // abriam o Word duas vezes para o mesmo .doc (uma fechava o Word no meio da conversao da outra).
   // Quem chega durante uma leitura espera e usa o resultado dela; o ciclo automatico (3 s) pega o que vier depois.
   let inboxScanning = null;
+  let inboxRevision = 0;
 
   const inboxPrintLocks = new Map();
 
@@ -2618,24 +2830,25 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
     const folder = inboxFolder();
 
-    if (inboxScanning) {
+    while (inboxScanning) {
 
       // Painel nao espera leitura em andamento (uma leitura enroscada segurava a lista): usa a ultima.
-      if (!force && inboxCache.data && inboxCache.folder === folder) return inboxCache.data;
+      if (!force && inboxCache.at && inboxCache.data && inboxCache.folder === folder) return inboxCache.data;
 
       await inboxScanning.catch(() => {});
 
-      if (inboxCache.data && inboxCache.folder === folder) return inboxCache.data;
+      if (inboxCache.at && inboxCache.data && inboxCache.folder === folder) return inboxCache.data;
 
     }
 
     if (force || !inboxCache.data || inboxCache.folder !== folder || Date.now() - inboxCache.at > 30000) {
 
+      const revision = inboxRevision;
       inboxScanning = printRunner.inbox(folder).then(result => {
 
         if (!result || !result.ok) throw err(502, `Nao foi possivel ler a pasta de recebimento: ${(result && result.error) || "erro"}`);
 
-        inboxCache = { at: Date.now(), folder, data: Array.isArray(result.files) ? result.files : [] };
+        inboxCache = { at: revision === inboxRevision ? Date.now() : 0, folder, data: Array.isArray(result.files) ? result.files : [] };
 
       });
 
@@ -2649,25 +2862,60 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
   // Arquivo de 1 pagina em conversa individual (Boleto, CRLV, Comprovante): imprime sozinho no caixa,
   // com alta velocidade (watcher em tempo real), e a cobranca fica pronta no botao "Cobrar".
+  // Uma nova sessao automatica nunca recupera documentos anteriores do balcao.
+  let autoBoletoSince = Date.now();
   let autoBoletoTimer = null;
   let inboxWatcher = null;
-  let inboxDebounce = null;
+  const arrivingPdfs = new Set();
+  let arrivalTimer = null;
+  let drainingArrivals = false;
+
+  function queueArrivingPdf(name) {
+    if (!db.settings.printAutoBoleto || path.extname(name).toLowerCase() !== ".pdf") return;
+    arrivingPdfs.add(name);
+    if (arrivalTimer || drainingArrivals) return;
+    arrivalTimer = setTimeout(async () => {
+      arrivalTimer = null;
+      drainingArrivals = true;
+      try {
+        while (arrivingPdfs.size) {
+          const next = arrivingPdfs.values().next().value;
+          arrivingPdfs.delete(next);
+          await runAutoBoleto(next);
+        }
+      } finally { drainingArrivals = false; }
+    }, 150);
+    arrivalTimer.unref();
+  }
 
   function setupInboxWatcher() {
     try {
       if (inboxWatcher) { inboxWatcher.close(); inboxWatcher = null; }
       const folder = inboxFolder();
-      if (!folder || !fs.existsSync(folder)) return;
-      inboxWatcher = fs.watch(folder, (eventType, filename) => {
-        if (!filename) return;
-        const ext = path.extname(filename).toLowerCase();
-        if (![".pdf", ".png", ".jpg", ".jpeg", ".docx", ".doc", ".xlsx"].includes(ext)) return;
-        clearTimeout(inboxDebounce);
-        inboxDebounce = setTimeout(() => {
-          inboxCache.at = 0; // invalida cache imediatamente
-          if (db.settings.printAutoBoleto) runAutoBoleto();
-        }, 350);
+      if (!folder) return;
+      try { fs.mkdirSync(folder, { recursive: true }); } catch { }
+      if (!fs.existsSync(folder)) return;
+      const watcher = fs.watch(folder, (eventType, filename) => {
+        try {
+          if (!filename) return;
+          const ext = path.extname(filename).toLowerCase();
+          if (![".pdf", ".png", ".jpg", ".jpeg", ".docx", ".doc", ".xlsx"].includes(ext)) return;
+          inboxCache.at = 0;
+          queueArrivingPdf(filename);
+        } catch (cause) {
+          // Um nome estranho nao pode derrubar o servidor (24/11: watcher do Drive caiu as 4h29).
+          console.error("Watcher da pasta de recebimento falhou:", cause.message);
+          const timer = setTimeout(setupInboxWatcher, 5000);
+          if (timer.unref) timer.unref();
+        }
       });
+      watcher.on("error", () => {
+        try { watcher.close(); } catch { }
+        if (inboxWatcher === watcher) inboxWatcher = null;
+        const timer = setTimeout(setupInboxWatcher, 5000);
+        if (timer.unref) timer.unref();
+      });
+      inboxWatcher = watcher;
       if (inboxWatcher.unref) inboxWatcher.unref();
     } catch (err) {
       // Watcher pode falhar em unidades remotas nao suportadas; polling continuo cobre isso
@@ -2707,9 +2955,10 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
     if (autoBoletoTimer.unref) autoBoletoTimer.unref();
   }
 
-  async function runAutoBoleto() {
+  async function runAutoBoleto(arrivalName) {
     try {
       if (!db.settings.printAutoBoleto) return;
+      const enabledSince = autoBoletoSince;
 
       // Caixa fechado = loja sem atendente: nao gasta papel sem ninguem para cobrar.
       if (!currentShift()) return scheduleAutoBoleto(6000);
@@ -2717,7 +2966,14 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
       const printer = db.settings.printBlackPrinter;
       if (!printer) return scheduleAutoBoleto(6000);
 
-      const files = await scanInbox(true);
+      let files;
+      if (arrivalName) {
+        const stat = await fs.promises.stat(inboxPath(arrivalName)).catch(() => null);
+        if (!stat?.isFile() || !stat.size) return;
+        files = [{ name: arrivalName, bytes: stat.size, modifiedAt: stat.mtime.toISOString() }];
+      } else {
+        files = await scanInbox(false);
+      }
       const recentCounterJobs = db.printJobs.filter(row =>
         row.source === "counter" &&
         row.state !== "failed" &&
@@ -2729,15 +2985,13 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
       for (const file of files) {
         if (autoCount >= 5) break;
-        if (file.kind !== "pdf" || file.valid === false || file.encrypted) continue;
-        if (file.pages !== 1) continue;
-        // Logo, arte e foto em PDF nao saem sozinhas: o cliente quase sempre quer outro papel ou tamanho.
-        if (!ehFolhaDeDocumento(file)) continue;
+        if (!arrivalName && (file.kind !== "pdf" || file.valid === false || file.encrypted || !(file.pages >= 1 && file.pages <= 10))) continue;
         const currentKey = `${file.name}|${file.bytes}`;
         if (printedKeys.has(currentKey) || autoBoletoIgnoredKeys.has(currentKey)) continue;
 
         // So o que acabou de chegar: arquivo antigo nao imprime sozinho ao ligar o recurso.
-        if (Date.now() - Date.parse(file.modifiedAt) > 30 * 60000) continue;
+        const modifiedAt = Date.parse(file.modifiedAt);
+        if (!(modifiedAt > enabledSince && modifiedAt <= Date.now()) || Date.now() - modifiedAt > 30 * 60000) continue;
 
         const full = inboxPath(file.name);
         const normName = normalizeFileName(file.name);
@@ -2758,6 +3012,29 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
           continue;
         }
 
+        // PDFs com foto predominante ou sem texto suficiente ficam para escolha no balcao.
+        const inspection = await runPdfTool(["auto-document", full]);
+        if (!inspection.ok || !fileHash) continue;
+        // Conta de agua/luz em A4 com 2 a 10 folhas: se UMA so tem codigo de barras, sai sozinha so ela (26/11, Copasa).
+        // Qualquer outro PDF de varias paginas continua pedindo a conferencia no balcao.
+        let onlyPages = null;
+        if (inspection.pages >= 2 && inspection.pages <= 10 && ehFolhaDeDocumento(inspection)) {
+          const scan = await printRunner.barcode(full);
+          const found = scan && scan.ok ? barcodeOnlyPages(scan.pages, inspection.pages) : null;
+          if (found && found.length === 1) onlyPages = found;
+        }
+        const checked = await fs.promises.stat(full).catch(() => null);
+        if (!checked || checked.size !== file.bytes || checked.mtime.toISOString() !== new Date(modifiedAt).toISOString()) continue;
+        if (!onlyPages && (!inspection.eligible || !ehFolhaDeDocumento(inspection))) {
+          autoBoletoIgnoredKeys.add(currentKey);
+          continue;
+        }
+        if (!db.settings.printAutoBoleto || enabledSince !== autoBoletoSince || !currentShift()) return;
+        // A leitura do PDF cede o controle: o atendente pode ter impresso enquanto ela rodava.
+        if (db.printJobs.some(job => job.source === "counter" && job.state !== "failed" &&
+          Date.now() - Date.parse(job.at) < 12 * 3600000 &&
+          (job.fileKey === currentKey || (fileHash && job.fileHash === fileHash)))) continue;
+
         // Atendente clicou neste arquivo agora: a automatica pula (a proxima volta ve o trabalho registrado).
         const unlock = lockInboxPrint([file.name]);
         if (!unlock) continue;
@@ -2777,7 +3054,8 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
             color: false,
             mode: "auto",
             auto: true,
-            barcode: false,
+            barcode: !!onlyPages,
+            ...(onlyPages ? { printPages: onlyPages } : {}),
             amountCents: db.settings.printBWCents,
             state: "printing",
             operator: "automatico"
@@ -2789,8 +3067,8 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
           recentCounterJobs.unshift(printJob);
           save();
 
-          const run = () => printRunner.print({ file: full, printer, color: false, quality: db.settings.printBWQuality || "High", margin: 25 });
-          const result = await (printQueue = printQueue.then(run, run));
+          const run = () => printRunner.print({ file: full, printer, color: false, quality: db.settings.printBWQuality || "High", margin: 25, ...(onlyPages ? { pages: onlyPages.join(",") } : {}) });
+          const result = await enqueuePrint(run);
           if (!result || !result.ok) {
             printJob.state = "failed";
             printJob.error = label(result && result.error ? result.error : "Falha desconhecida", 200);
@@ -2801,7 +3079,7 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
           printJob.state = "printed";
           printJob.printedAt = now();
-          event("balcao", "Arquivo impresso automaticamente", `${file.name}: 1 pag P&B (${printer})`, "automatico");
+          event("balcao", "Arquivo impresso automaticamente", `${file.name}: 1 pag P&B${onlyPages ? ` (so a folha do boleto, pag ${onlyPages[0]} de ${inspection.pages})` : ""} (${printer})`, "automatico");
           save();
           autoCount++;
         } catch (cause) {
@@ -2811,14 +3089,23 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
     } catch (cause) {
       console.error("Leitura para impressão automática falhou:", cause.message);
     }
-    if (db.settings.printAutoBoleto) scheduleAutoBoleto(3000);
+    if (!arrivalName && db.settings.printAutoBoleto) scheduleAutoBoleto(30000);
   }
 
   // Servidor reiniciou com o recurso ligado: inicia o watcher e ciclo
+  try { fs.mkdirSync(inboxFolder(), { recursive: true }); } catch { }
   if (db.settings.printAutoBoleto) {
     setupInboxWatcher();
     scheduleAutoBoleto(1500);
   }
+
+  // Preaquece a contagem de paginas da fila em segundo plano: o primeiro acesso ao painel
+  // (principalmente depois de trocar a pasta de recebimento) nao espera abrir todos os arquivos.
+  const inboxPrewarm = setTimeout(() => { scanInbox(false).catch(() => {}); }, 3000);
+  if (inboxPrewarm.unref) inboxPrewarm.unref();
+
+  // Aprende o hash dos arquivos recentes para pegar a copia manual que chegar depois de um reinicio.
+  seedInboxHashes().catch(() => {});
 
   // Faxina da pasta de recebimento: backup de ferramenta (o WaSpeed baixa ~117 MB por dia
   // as 10h28), zip, rar e executavel GRANDES nao sao imprimiveis e incham a pasta que sincroniza
@@ -2884,11 +3171,296 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
   }
 
-  // Aviso de chegada: so lista nomes (nao abre PDF nenhum) a cada 20 s.
+  // Backups diarios do WaSpeed (JSON de ~110 MB que chega as 10h28) nao sao impressao e nao
+  // precisam ficar para sempre. Guarda os ultimos 7 dias e apaga o resto. So mexe em
+  // backup_*.json dentro da pasta de lixo: documento de cliente nunca cai aqui.
+  const backupSweep = { at: 0, running: false };
+  const JUNK_BACKUP_DAYS = 7;
+
+  async function purgeOldBackups() {
+
+    if (backupSweep.running || Date.now() - backupSweep.at < 6 * 3600000) return;
+
+    backupSweep.at = Date.now();
+
+    backupSweep.running = true;
+
+    try {
+
+      const dest = process.env.LHM_JUNK_ARCHIVE || path.join(path.dirname(__dirname), "_arquivos-nao-imprimiveis");
+
+      if (!fs.existsSync(dest)) return;
+
+      const cutoff = Date.now() - JUNK_BACKUP_DAYS * 86400000;
+
+      let removed = 0;
+
+      let freed = 0;
+
+      for (const entry of await fs.promises.readdir(dest, { withFileTypes: true })) {
+
+        if (!entry.isFile() || !/^backup_.*\.json$/i.test(entry.name)) continue;
+
+        const full = path.join(dest, entry.name);
+
+        const stat = await fs.promises.stat(full).catch(() => null);
+
+        if (!stat || stat.mtimeMs >= cutoff) continue;
+
+        await fs.promises.unlink(full).catch(() => null);
+
+        removed++;
+
+        freed += stat.size;
+
+      }
+
+      if (removed) { event("sistema", "Backups antigos do WaSpeed removidos", `${removed} arquivo(s), ${Math.round(freed / 1048576)} MB. Mantidos os ultimos ${JUNK_BACKUP_DAYS} dias`, "faxina"); save(); }
+
+    } catch (cause) {
+
+      console.error("Limpeza dos backups antigos falhou:", cause.message);
+
+    } finally { backupSweep.running = false; }
+
+  }
+
+  // Copia diaria do banco para o Google Drive. O backup local e a rotacao de .bak ficam no
+  // mesmo computador; este sai da maquina. Um arquivo por dia em Backups do Banco\AAAA-MM.
+  // Regra: 90 dias de copias diarias e o ultimo backup de cada mes fica para sempre.
+  const DB_DRIVE_DIR = process.env.LHM_DB_DRIVE || "L:\\Meu Drive\\Rotina Diaria\\Backups do Banco";
+  const DB_DRIVE_DAYS = 90;
+  const dbDriveSweep = { at: 0, running: false, day: "" };
+
+  async function pruneDriveBackups() {
+
+    if (!fs.existsSync(DB_DRIVE_DIR)) return;
+
+    const cutoff = Date.now() - DB_DRIVE_DAYS * 86400000;
+
+    let removed = 0;
+
+    for (const entry of await fs.promises.readdir(DB_DRIVE_DIR, { withFileTypes: true })) {
+
+      if (!entry.isDirectory() || !/^\d{4}-\d{2}$/.test(entry.name)) continue;
+
+      const dir = path.join(DB_DRIVE_DIR, entry.name);
+
+      const names = (await fs.promises.readdir(dir).catch(() => []))
+        .filter(name => /^db-\d{4}-\d{2}-\d{2}\.json$/.test(name))
+        .sort();
+
+      if (!names.length) continue;
+
+      // O ultimo do mes nunca sai: e a foto fechada daquele periodo.
+      const keepLast = names[names.length - 1];
+
+      for (const name of names) {
+
+        if (name === keepLast) continue;
+
+        const when = Date.parse(name.slice(3, 13));
+
+        if (!Number.isFinite(when) || when >= cutoff) continue;
+
+        await fs.promises.unlink(path.join(dir, name)).catch(() => null);
+
+        removed++;
+
+      }
+
+    }
+
+    if (removed) { event("sistema", "Backups antigos do banco no Drive removidos", `${removed} arquivo(s). Mantidos 90 dias diarios e o ultimo de cada mes`, "backup"); save(); }
+
+  }
+
+  async function backupDatabaseToDrive() {
+
+    if (dbDriveSweep.running) return;
+
+    const day = now().slice(0, 10);
+
+    // Atualiza a copia do dia a cada hora: se o PC cair a noite, perde no maximo 1 hora de venda.
+    if (Date.now() - dbDriveSweep.at < 60 * 60000) return;
+
+    dbDriveSweep.at = Date.now();
+
+    dbDriveSweep.running = true;
+
+    try {
+
+      const dir = path.join(DB_DRIVE_DIR, monthFolder(new Date()));
+
+      await fs.promises.mkdir(dir, { recursive: true });
+
+      const dest = path.join(dir, `db-${day}.json`);
+
+      // Stringify sincrono: retrato consistente do banco, nunca um arquivo pela metade.
+      const tmp = `${dest}.tmp`;
+
+      await fs.promises.writeFile(tmp, JSON.stringify(db), "utf8");
+
+      await fs.promises.rename(tmp, dest);
+
+      // Segredo do cofre: sem ele os dados criptografados nao abrem em outra maquina.
+      const key = path.join(dataDir, "cofre.chave");
+
+      const keyDest = path.join(DB_DRIVE_DIR, "cofre.chave");
+
+      if (fs.existsSync(key) && !fs.existsSync(keyDest)) await fs.promises.copyFile(key, keyDest);
+
+      for (const sub of ["contas", "provas"]) {
+
+        const from = path.join(dataDir, sub);
+
+        if (!fs.existsSync(from)) continue;
+
+        const to = path.join(DB_DRIVE_DIR, "anexos", sub);
+
+        await fs.promises.mkdir(to, { recursive: true });
+
+        for (const name of await fs.promises.readdir(from)) {
+
+          const target = path.join(to, name);
+
+          if (fs.existsSync(target)) continue;
+
+          await fs.promises.copyFile(path.join(from, name), target).catch(() => null);
+
+        }
+
+      }
+
+      dbDriveSweep.day = day;
+
+      await pruneDriveBackups();
+
+    } catch (cause) {
+
+      console.error("Backup do banco no Drive falhou:", cause.message);
+
+      try { event("sistema", "Backup do banco no Drive falhou", label(cause.message, 200), "backup"); save(); } catch { }
+
+    } finally { dbDriveSweep.running = false; }
+
+  }
+
+  // Quarentena de duplicados: o que ficou 7 dias sem uso e so copia do arquivo da fila.
+  // Roda no maximo a cada 6h, junto com o vigia da pasta.
+  const duplicateSweep = { at: 0, running: false };
+
+  async function purgeDuplicateFolder(folder) {
+
+    if (duplicateSweep.running || Date.now() - duplicateSweep.at < 6 * 3600000) return;
+
+    duplicateSweep.at = Date.now();
+
+    duplicateSweep.running = true;
+
+    try {
+
+      const dir = path.join(folder, INBOX_DUPLICATE_DIR);
+
+      if (!fs.existsSync(dir)) return;
+
+      const cutoff = Date.now() - 7 * 86400000;
+
+      let removed = 0;
+
+      for (const entry of await fs.promises.readdir(dir, { withFileTypes: true })) {
+
+        if (!entry.isFile()) continue;
+
+        const full = path.join(dir, entry.name);
+
+        const stat = await fs.promises.stat(full).catch(() => null);
+
+        if (stat && stat.mtimeMs < cutoff) { await fs.promises.unlink(full); removed++; }
+
+      }
+
+      if (removed) { event("balcao", "Duplicados antigos removidos", `${removed} arquivo(s) da quarentena`, "faxina"); save(); }
+
+    } catch (cause) {
+
+      console.error("Faxina de duplicados falhou:", cause.message);
+
+    } finally { duplicateSweep.running = false; }
+
+  }
+
+  // Arquivamento local dos impressos antigos: tira da fila o que ja saiu e tem mais de 7 dias,
+  // sem apagar. Fica em D:\Nexcafe\Recebimento de Arquivos\_arquivo\AAAA-MM, fora da leitura do painel.
+  const INBOX_ARCHIVE_DIR = "_arquivo";
+  const INBOX_ARCHIVE_DAYS = 7;
+  const archiveSweep = { at: 0, running: false };
+
+  async function archiveOldPrinted(folder) {
+
+    if (archiveSweep.running || Date.now() - archiveSweep.at < 6 * 3600000) return;
+
+    archiveSweep.at = Date.now();
+
+    archiveSweep.running = true;
+
+    try {
+
+      const cutoff = Date.now() - INBOX_ARCHIVE_DAYS * 86400000;
+
+      const printedKeys = new Set(db.printJobs
+        .filter(row => row.source === "counter" && row.state === "printed" && row.fileKey)
+        .map(row => row.fileKey));
+
+      const destRoot = path.join(folder, INBOX_ARCHIVE_DIR);
+
+      let moved = 0;
+
+      for (const entry of await fs.promises.readdir(folder, { withFileTypes: true })) {
+
+        if (!entry.isFile() || moved >= 100) continue;
+
+        const full = path.join(folder, entry.name);
+
+        const stat = await fs.promises.stat(full).catch(() => null);
+
+        if (!stat || stat.mtimeMs >= cutoff) continue;
+
+        if (!printedKeys.has(`${entry.name}|${stat.size}`)) continue;
+
+        const month = new Date(stat.mtimeMs).toISOString().slice(0, 7);
+
+        const destDir = path.join(destRoot, month);
+
+        await fs.promises.mkdir(destDir, { recursive: true });
+
+        const parsed = path.parse(entry.name);
+
+        let dest = path.join(destDir, entry.name);
+
+        for (let n = 1; fs.existsSync(dest); n++) dest = path.join(destDir, `${parsed.name} (${n})${parsed.ext}`);
+
+        await fs.promises.rename(full, dest);
+
+        moved++;
+
+      }
+
+      if (moved) { event("balcao", "Impressos antigos arquivados", `${moved} arquivo(s) foram para ${INBOX_ARCHIVE_DIR}`, "faxina"); save(); }
+
+    } catch (cause) {
+
+      console.error("Arquivamento de impressos antigos falhou:", cause.message);
+
+    } finally { archiveSweep.running = false; }
+
+  }
+
+  // Aviso de chegada: consulta apenas os nomes, inclusive quando a impressao automatica esta desligada.
   // Na primeira volta aprende o que ja existe; dai em diante, arquivo novo vira aviso para o painel.
   let inboxWatch = { names: null, news: [], timer: null };
 
-  function scheduleInboxWatch(delay = 20000) {
+  function scheduleInboxWatch(delay = 2000) {
 
     clearTimeout(inboxWatch.timer);
 
@@ -2931,6 +3503,10 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
           if (inboxWatch.names.has(name)) continue;
 
+          // Copia manual do mesmo arquivo que a extensao ja entregou: separa antes de avisar/imprimir.
+          if (await isDuplicateArrival(name)) { chegou = true; continue; }
+
+          queueArrivingPdf(name);
           inboxWatch.news.unshift({ name, at: now() });
 
           event("balcao", "Arquivo recebido", name, "pasta");
@@ -2941,7 +3517,11 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
         inboxWatch.names = files;
 
-        if (chegou) save();
+        if (chegou) {
+          inboxRevision++;
+          inboxCache.at = 0;
+          save();
+        }
 
       }
 
@@ -2950,24 +3530,40 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
       // Faxina ao lado do vigia: move lixo grande nao imprimivel para o arquivo local.
       archiveBigJunk(folder);
 
+      purgeOldBackups();
+
+      backupDatabaseToDrive();
+
+      purgeDuplicateFolder(folder);
+
+      archiveOldPrinted(folder);
+
     } catch { /* pasta fora do ar (Drive sincronizando): tenta de novo no proximo ciclo */ }
 
     scheduleInboxWatch();
 
   }
 
-  scheduleInboxWatch(8000);
+  scheduleInboxWatch(0);
 
   // Resumo do dia da impressao de balcao: para conferir no fechamento do caixa.
+  // Impressoes dos ultimos 7 dias sem cobranca ligada e sem baixa do atendente.
+  // Em 26/11 eram 38: a maioria cobrada no cupom sem ligar ao trabalho, por isso existe a baixa "ja cobrado".
+  function unbilledPrintJobs() {
+
+    const weekAgo = new Date(Date.now() - 7 * 86400000).toISOString();
+
+    return db.printJobs.filter(row => row.source === "counter" && row.state === "printed" && !row.chargeId && !row.settledAt && (row.printedAt || row.at) >= weekAgo);
+
+  }
+
   function inboxDaySummary() {
 
     const startOfDay = new Date(new Date().getFullYear(), new Date().getMonth(), new Date().getDate()).toISOString();
 
     const dayJobs = db.printJobs.filter(row => row.source === "counter" && row.state === "printed" && (row.printedAt || row.at) >= startOfDay);
 
-    const weekAgo = new Date(Date.now() - 7 * 86400000).toISOString();
-
-    const missing = db.printJobs.filter(row => row.source === "counter" && row.state === "printed" && !row.chargeId && (row.printedAt || row.at) >= weekAgo);
+    const missing = unbilledPrintJobs();
 
     return {
 
@@ -3017,6 +3613,49 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
   }
 
+  // Historico no Drive: uma copia por vez, depois que o arquivo ja esta local e a impressao
+  // nao depende dela. Sem isso a copia lenta do Drive voltaria para o caminho critico.
+  // Fica em subpasta AAAA-MM: a pasta raiz deixa de virar um saco de centenas de arquivos.
+  let historyQueue = Promise.resolve();
+
+  function monthFolder(date) {
+
+    return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}`;
+
+  }
+
+  function copyToHistory(folder, name) {
+
+    historyQueue = historyQueue.then(async () => {
+
+      try {
+
+        const src = path.join(folder, name);
+
+        const stat = await fs.promises.stat(src).catch(() => null);
+
+        const destDir = path.join(PRINT_HISTORY_DIR, monthFolder(stat ? new Date(stat.mtimeMs) : new Date()));
+
+        const dest = path.join(destDir, name);
+
+        await fs.promises.mkdir(destDir, { recursive: true });
+
+        const exists = await fs.promises.stat(dest).then(() => true, () => false);
+
+        if (!exists) await fs.promises.copyFile(src, dest);
+
+      } catch (cause) {
+
+        console.warn("Historico no Drive falhou:", cause.message);
+
+      }
+
+    });
+
+    return historyQueue;
+
+  }
+
   const attempts = new Map();
 
   const enrollAttempts = new Map();
@@ -3028,6 +3667,22 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
     const p = url.pathname;
 
     if (p === "/api/bootstrap" && req.method === "GET") return send(res, 200, { ok: true, initialized: db.users.length > 0, canSetup: loopback(req) });
+
+    // Consulta do instalador (estacao sem token): o painel diz qual ID usar para o numero da estacao
+    // e se a chave de instalacao confere, antes de instalar. Publica como o bootstrap, sem dados do painel.
+    if (p === "/api/agent/station-info" && req.method === "GET") {
+
+      const key = String(url.searchParams.get("key") || "");
+
+      if (!sameSecret(key, db.installKey)) throw err(401, "Chave de instalacao invalida");
+
+      const number = String(url.searchParams.get("number") || "");
+
+      const found = /^[1-9][0-9]{0,2}$/.test(number) ? Object.values(db.machines).find(m => new RegExp(`^m[aá]quina\\s*0*${number}$`, "i").test(String(m.name || "").trim())) : null;
+
+      return send(res, 200, { ok: true, machineId: found ? found.id : "", name: found ? found.name : "", linked: !!(found && found.agentHash) });
+
+    }
 
     if (p === "/api/setup" && req.method === "POST") {
 
@@ -3155,7 +3810,7 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
       const token = crypto.randomBytes(32).toString("base64url");
 
-      item.agentHash = hash(token); item.reenrollUntil = null; item.name = name; touch(item); event(id, "Agente vinculado", name, "instalador"); save();
+      item.agentHash = hash(token); item.reenrollUntil = null; delete item.agentRefusal; agentRefusals.delete(id); touch(item); event(id, "Agente vinculado", name, "instalador"); save();
 
       return send(res, 200, { ok: true, token, machineId: id });
 
@@ -3407,6 +4062,8 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
       if (!printer) throw err(409, `Impressora ${color ? "colorida" : "preto e branco"} nao configurada no Atendimento`);
 
+      if (await printerMissing(printer)) throw err(409, `A impressora "${printer}" nao existe neste computador do caixa. Abra Atendimento > Impressoras e escolha a impressora certa (ex.: a que aparece ligada no Windows).`);
+
       const uploadSessionId = item.session.id;
 
       const body = await readRaw(req, 60 * 1024 * 1024);
@@ -3437,7 +4094,7 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
       const run = () => printRunner.print({ file, printer, color, quality });
 
-      const result = await (printQueue = printQueue.then(run, run));
+      const result = await enqueuePrint(run);
 
       fs.rmSync(file, { force: true });
 
@@ -3568,6 +4225,71 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
     // quem confere e o state de uso unico criado em /api/marketing/gmb-api/connect.
 
     if (p === "/api/marketing/gmb-api/callback" && req.method === "GET") return gmbCallback(res, url);
+
+    // Extensao do WhatsApp instalada no mesmo computador: entrega o arquivo direto na pasta local.
+    // Fica antes do login porque quem chama e a extensao, nao o painel; so aceita da propria maquina.
+    if (p === "/api/print/inbox/ingest" && req.method === "POST") {
+
+      if (!privateAddress(req)) throw err(403, "Recebimento apenas na rede local do balcao");
+
+      if (String(req.headers["x-nexcafe-ingest"] || "") !== "nexcafe-local-2026") throw err(403, "Chave de recebimento invalida");
+
+      let name = "";
+
+      try { name = decodeURIComponent(String(req.headers["x-nexcafe-name"] || "")); } catch { throw err(400, "Nome do arquivo invalido"); }
+
+      name = path.basename(name).replace(/[\\/:*?"<>|]+/g, "-").replace(/[.\s]+$/, "").trim().slice(0, 180);
+
+      if (!name) throw err(400, "Arquivo sem nome");
+
+      const ext = path.extname(name).toLowerCase();
+
+      if (![".pdf", ".jpg", ".jpeg", ".png", ".webp"].includes(ext)) throw err(400, "Tipo de arquivo nao aceito");
+
+      const buf = await readRaw(req, 40 * 1024 * 1024);
+
+      if (!buf.length) throw err(400, "Arquivo vazio");
+
+      // Mesmo conteudo ja recebido nos ultimos 10 min (as duas maquinas baixando a mesma mensagem):
+      // nao grava de novo e devolve sucesso para a extensao nao cair no download manual.
+      const hash = crypto.createHash("sha256").update(buf).digest("hex");
+      const prior = recentInboxHashes.get(hash);
+      if (prior && prior.bytes === buf.length && Date.now() - prior.at < INBOX_DUPLICATE_WINDOW) {
+        event("balcao", "Arquivo duplicado ignorado", `${name} (mesmo conteudo de ${prior.name})`, "extensao");
+        save();
+        return send(res, 200, { ok: true, duplicate: true, name: prior.name, bytes: buf.length, folder: inboxFolder() });
+      }
+
+      const folder = inboxFolder();
+
+      await fs.promises.mkdir(folder, { recursive: true });
+
+      const parsed = path.parse(name);
+
+      let finalName = name;
+
+      for (let n = 1; fs.existsSync(path.join(folder, finalName)); n++) finalName = `${parsed.name} (${n})${parsed.ext}`;
+
+      await fs.promises.writeFile(path.join(folder, finalName), buf);
+
+      rememberInboxHash(hash, finalName, buf.length);
+
+      inboxRevision++;
+
+      inboxCache.at = 0;
+
+      queueArrivingPdf(finalName);
+
+      copyToHistory(folder, finalName).catch(() => {});
+
+      // Origem do arquivo no log: permite conferir qual balcao enviou (segundo caixa).
+      if (!loopback(req)) {
+        try { fs.appendFileSync(path.join(dataDir, "servidor.log"), `${now()} RECEBIDO pela rede: ${finalName} de ${req.socket.remoteAddress}\n`); } catch { }
+      }
+
+      return send(res, 200, { ok: true, name: finalName, bytes: buf.length, folder });
+
+    }
 
     origin(req);
 
@@ -4683,6 +5405,12 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
       // Impressao do balcao lancada no cupom: a venda fecha e o trabalho sai de "falta cobrar".
       const printJobIds = (Array.isArray(input.printJobIds) ? input.printJobIds : input.printJobId ? [input.printJobId] : []).map(value => label(value, 60)).filter(Boolean);
+
+      // Impressao ja cobrada em outro balcao: nao deixa criar uma segunda venda do mesmo trabalho.
+      for (const id of printJobIds) {
+        const printJob = db.printJobs.find(row => row.id === id && row.source === "counter");
+        if (printJob && (printJob.chargeId || printJob.settledAt)) throw err(409, "Esta impressao ja foi cobrada. Remova a impressao do cupom e finalize de novo.");
+      }
 
       const sale = charge("sale", `Venda balcao: ${items.map(row => `${row.quantity}x ${row.name}`).join(", ").slice(0, 160)}`, finalTotalCents, { items, discountCents, originalTotalCents: amountCents, ref, clientId, campaign: campaignCode(input.campaign), origin: pickOrigin(input.origin), ...(printJobIds.length ? { printJobId: printJobIds[0] } : {}) });
 
@@ -6146,15 +6874,26 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
       const receipt = receiptProduct();
 
       // Ultimo trabalho de balcao de cada arquivo (mesmo nome e tamanho): mostra o que ja saiu e o que ja foi cobrado.
+      // Uma passada pelos trabalhos em vez de varrer a lista inteira por arquivo: com centenas de arquivos
+      // na pasta isso segurava a atualizacao do painel a cada 10 s.
+      const jobByKey = new Map();
+      const jobByContent = new Map();
+      for (const row of db.printJobs) {
+        if (row.source !== "counter" || row.state === "cancelled") continue;
+        if (row.fileKey && !jobByKey.has(row.fileKey)) jobByKey.set(row.fileKey, row);
+        if (row.fileName && row.fileBytes !== undefined) {
+          const contentKey = `${row.fileBytes}|${normalizeFileName(row.fileName)}`;
+          if (!jobByContent.has(contentKey)) jobByContent.set(contentKey, row);
+        }
+      }
       const files = data.map(file => {
 
         const key = `${file.name}|${file.bytes}`;
 
-        let job = db.printJobs.find(row => row.source === "counter" && row.fileKey === key && row.state !== "cancelled");
+        let job = jobByKey.get(key) || null;
         let duplicateOf = null;
         if (!job) {
-          const norm = normalizeFileName(file.name);
-          const orig = db.printJobs.find(row => row.source === "counter" && row.fileBytes === file.bytes && normalizeFileName(row.fileName) === norm && row.state !== "cancelled");
+          const orig = jobByContent.get(`${file.bytes}|${normalizeFileName(file.name)}`);
           if (orig) {
             job = orig;
             duplicateOf = orig.fileName;
@@ -6174,6 +6913,7 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
       // Liga/desliga o boleto de 1 pagina imprimindo sozinho. A cobranca continua manual.
       const input = await readBody(req);
 
+      if (input.enabled === true && !db.settings.printAutoBoleto) autoBoletoSince = Date.now();
       db.settings.printAutoBoleto = input.enabled === true;
 
       event("sistema", db.settings.printAutoBoleto ? "Impressão automática de 1 pág ligada" : "Impressão automática de 1 pág desligada", "PDFs de 1 pág (boletos, CRLV, comprovantes) imprimem sozinhos", user.name);
@@ -6218,8 +6958,8 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
       const total = Number.isInteger(preview.total) ? preview.total : null;
 
-      // 1 pagina nao tem o que escolher; acima de 10 a conferencia fica lenta (trabalho escolar).
-      if (!total || total < 2 || total > 10) return send(res, 200, { ok: true, fatura: false, totalPages: total });
+      // 1 pagina nao tem o que escolher; acima de 30 o painel pede confirmacao das folhas (sem miniaturas).
+      if (!total || total < 2 || total > 30) return send(res, 200, { ok: true, fatura: false, totalPages: total });
 
       // Sugestao: se so algumas paginas tem codigo de barras de boleto, elas vem marcadas;
       // senao todas vem marcadas (documento comum: um clique autoriza e sai inteiro).
@@ -6288,11 +7028,27 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
       // PDF falso (pagina da internet salva com nome .pdf) e Office que nao converteu: recusa antes de gastar papel.
       let info = null;
 
-      if (ext === ".pdf" || PRINT_OFFICE_EXTS.includes(ext)) {
+      // PDF que a leitura da pasta ja validou (mesmo tamanho): usa a contagem dela e poupa ~1 s antes de imprimir.
+      const lido = ext === ".pdf" && !password && Array.isArray(inboxCache.data)
+        ? inboxCache.data.find(row => row.name === name && row.bytes === stat.size && row.valid === true && Number.isInteger(row.pages) && row.pages > 0)
+        : null;
+
+      if (lido) info = { ok: true, valid: true, pages: lido.pages };
+
+      else if (ext === ".pdf" || PRINT_OFFICE_EXTS.includes(ext)) {
 
         info = await printRunner.info(file, password);
 
         if (!info || !info.ok || info.valid === false) throw err(400, (info && info.problem) || "Nao foi possivel ler o documento");
+
+      }
+
+      // Aba antiga do painel (sem Ctrl+F5) mandava PDF de varias paginas direto, sem conferencia (26/11, exame de 12 pag).
+      // O painel atual sempre manda as paginas autorizadas (printPages) ou o documento inteiro (fullDoc).
+      if (ext === ".pdf" && (input.mode === "bw" || input.mode === "color") && info && info.pages > 1
+        && !Array.isArray(input.printPages) && input.fullDoc !== true && input.reprint !== true) {
+
+        throw err(409, `Documento com ${info.pages} paginas: confira as folhas antes de imprimir. Se o cartao de conferencia nao abriu, atualize o painel (Ctrl+F5).`);
 
       }
 
@@ -6334,6 +7090,8 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
       const printer = color ? db.settings.printColorPrinter : db.settings.printBlackPrinter;
 
       if (!printer) throw err(409, `Impressora ${color ? "colorida" : "preto e branco"} nao configurada no Atendimento`);
+
+      if (await printerMissing(printer)) throw err(409, `A impressora "${printer}" nao existe neste computador do caixa. Abra Atendimento > Impressoras e escolha a impressora certa (ex.: a que aparece ligada no Windows).`);
 
       const quality = mode === "special" ? "High" : (color ? (db.settings.printColorQuality || "High") : (db.settings.printBWQuality || "High"));
 
@@ -6381,7 +7139,7 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
       const run = () => printRunner.print({ file: printFile, printer, color, quality, margin, ...(printPages ? { pages: printPages.join(",") } : {}), password, copies, duplex });
 
-      const result = await (printQueue = printQueue.then(run, run));
+      const result = await enqueuePrint(run);
 
       if (!result || !result.ok) {
 
@@ -6437,6 +7195,8 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
       const printer = color ? db.settings.printColorPrinter : db.settings.printBlackPrinter;
 
       if (!printer) throw err(409, `Impressora ${color ? "colorida" : "preto e branco"} nao configurada no Atendimento`);
+
+      if (await printerMissing(printer)) throw err(409, `A impressora "${printer}" nao existe neste computador do caixa. Abra Atendimento > Impressoras e escolha a impressora certa (ex.: a que aparece ligada no Windows).`);
 
       // Clique duplo em "Imprimir selecionados" (ou arquivo ja saindo por outro botao): recusa o lote inteiro.
       const unlock = lockInboxPrint(items.map(row => path.basename(String(row.name))));
@@ -6515,7 +7275,7 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
           const run = () => printRunner.print({ file, printer, color, quality, margin: 25, ...(row.printPages ? { pages: row.printPages.join(",") } : {}), password, copies, duplex });
 
-          const result = await (printQueue = printQueue.then(run, run));
+          const result = await enqueuePrint(run);
 
           if (!result || !result.ok) {
 
@@ -6576,6 +7336,8 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
       const printer = color ? db.settings.printColorPrinter : db.settings.printBlackPrinter;
 
       if (!printer) throw err(409, `Impressora ${color ? "colorida" : "preto e branco"} nao configurada no Atendimento`);
+
+      if (await printerMissing(printer)) throw err(409, `A impressora "${printer}" nao existe neste computador do caixa. Abra Atendimento > Impressoras e escolha a impressora certa (ex.: a que aparece ligada no Windows).`);
 
       const unlock = lockInboxPrint(items.map(row => path.basename(String(row.name))));
 
@@ -6654,7 +7416,7 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
       const run = () => printRunner.print({ file: gridPdf, printer, color, quality, margin: 25, copies, duplex: false });
 
-      const result = await (printQueue = printQueue.then(run, run));
+      const result = await enqueuePrint(run);
 
       if (!result || !result.ok) {
 
@@ -6709,6 +7471,8 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
       const printer = color ? db.settings.printColorPrinter : db.settings.printBlackPrinter;
 
       if (!printer) throw err(409, `Impressora ${color ? "colorida" : "preto e branco"} nao configurada no Atendimento`);
+
+      if (await printerMissing(printer)) throw err(409, `A impressora "${printer}" nao existe neste computador do caixa. Abra Atendimento > Impressoras e escolha a impressora certa (ex.: a que aparece ligada no Windows).`);
 
       const unlock = lockInboxPrint([name]);
 
@@ -6767,7 +7531,7 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
       const run = () => printRunner.print({ file: nupPdf, printer, color, quality, margin: 25, copies, duplex: false });
 
-      const result = await (printQueue = printQueue.then(run, run));
+      const result = await enqueuePrint(run);
 
       if (!result || !result.ok) {
 
@@ -6810,7 +7574,9 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
       const file = inboxPath(name);
 
-      if (!fs.existsSync(file) || !fs.statSync(file).isFile()) throw err(404, "Arquivo nao encontrado na pasta de recebimento");
+      const stat = fs.existsSync(file) ? fs.statSync(file) : null;
+
+      if (!stat || !stat.isFile()) throw err(404, "Arquivo nao encontrado na pasta de recebimento");
 
       const sheets = number(input.sheets ?? 1, 1, 500, "Folhas");
 
@@ -6818,7 +7584,11 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
       const amountCents = sheets * (color ? db.settings.printColorCents : db.settings.printBWCents);
 
-      const printJob = { id: uuid(), at: now(), source: "counter", machineId: "balcao", fileName: `${name} (janela do Windows)`, fileKey: `${name}|manual|${now()}`, fileBytes: 0, printer: color ? db.settings.printColorPrinter : db.settings.printBlackPrinter, pages: sheets, copies: 1, duplex: false, color, mode: "manual", amountCents, state: "printed", printedAt: now(), operator: user.name };
+      // "fora": o atendente abriu e imprimiu por conta propria (Word baixado, 26/11). Sem isso, janela do Windows.
+      const origem = input.origem === "fora" ? "impresso fora do painel" : "janela do Windows";
+
+      // Ligado ao arquivo (nome|tamanho): a linha passa a "Impresso (cobrar)"/"Cobrado" e um novo clique avisa que ja saiu.
+      const printJob = { id: uuid(), at: now(), source: "counter", machineId: "balcao", fileName: `${name} (${origem})`, fileKey: `${name}|${stat.size}`, fileBytes: stat.size, printer: color ? db.settings.printColorPrinter : db.settings.printBlackPrinter, pages: sheets, copies: 1, duplex: false, color, mode: "manual", amountCents, state: "printed", printedAt: now(), operator: user.name };
 
       db.printJobs.unshift(printJob);
 
@@ -6826,11 +7596,11 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
       save();
 
-      event("balcao", "Impressao registrada a mao", `${name}: ${sheets} folha(s) ${color ? "colorida" : "P&B"} pela janela do Windows`, user.name);
+      event("balcao", "Impressao registrada a mao", `${name}: ${sheets} folha(s) ${color ? "colorida" : "P&B"} (${origem})`, user.name);
 
       save();
 
-      return send(res, 200, { ok: true, jobId: printJob.id, name: printJob.fileName, pages: sheets, color, noColor: false, amountCents, unitCents: color ? db.settings.printColorCents : db.settings.printBWCents, printer: printJob.printer || "janela do Windows" });
+      return send(res, 200, { ok: true, jobId: printJob.id, name: printJob.fileName, pages: sheets, color, noColor: false, amountCents, unitCents: color ? db.settings.printColorCents : db.settings.printBWCents, printer: printJob.printer || origem });
 
     }
 
@@ -6860,6 +7630,39 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
       inboxCache.at = 0; // invalida cache para atualizar dimensoes e visualizacao
 
       return send(res, 200, { ok: true, width: resRotate.width, height: resRotate.height });
+
+    }
+
+    if (p === "/api/print/unbilled" && req.method === "GET") {
+
+      const jobs = unbilledPrintJobs().map(row => ({ id: row.id, at: row.printedAt || row.at, fileName: row.fileName || "", pages: row.pages || 1, amountCents: row.amountCents || 0, color: row.billedColor === undefined ? !!row.color : !!row.billedColor, noColor: !!row.noColor, auto: !!row.auto, printer: row.printer || "" }));
+
+      return send(res, 200, { ok: true, jobs });
+
+    }
+
+    if (p === "/api/print/settle" && req.method === "POST") {
+
+      // Baixa sem venda: ja cobrado no cupom/Nova Venda sem ligar ao trabalho, ou cortesia/erro de impressao.
+      const input = await readBody(req);
+
+      const job = db.printJobs.find(row => row.id === label(input.jobId, 60) && row.source === "counter");
+
+      if (!job) throw err(404, "Impressao nao encontrada");
+
+      if (job.chargeId) throw err(409, "Esta impressao ja foi cobrada");
+
+      const reasons = { cobrado: "ja cobrado no caixa", cortesia: "cortesia ou erro de impressao" };
+
+      if (!reasons[input.reason]) throw err(400, "Motivo invalido");
+
+      Object.assign(job, { settledAt: now(), settledReason: input.reason, settledBy: user.name });
+
+      event("balcao", "Impressao baixada sem venda", `${job.fileName || "impressao"}: ${reasons[input.reason]} (R$ ${((job.amountCents || 0) / 100).toFixed(2)})`, user.name);
+
+      save();
+
+      return send(res, 200, { ok: true });
 
     }
 
@@ -6982,7 +7785,7 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
         const fileName = `Link_${Date.now()}_${baseName}`;
         fs.writeFileSync(path.join(folder, fileName), buf);
         inboxCache.at = 0;
-        if (db.settings.printAutoBoleto) runAutoBoleto();
+        queueArrivingPdf(fileName);
         return send(res, 200, { ok: true, name: fileName, bytes: buf.length });
       } catch (e) {
         throw err(502, `Falha ao baixar do link: ${e.message}`);
@@ -6990,7 +7793,7 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
     }
 
     if (p === "/api/print/inbox/upload" && req.method === "POST") {
-      const input = await readBody(req);
+      const input = await readBody(req, 40 * 1024 * 1024);
       const folder = inboxFolder();
       if (!folder || !fs.existsSync(folder)) throw err(500, "Pasta de recebimento não encontrada");
       if (!input.content || !input.name) throw err(400, "Arquivo não enviado");
@@ -7000,7 +7803,7 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
       const safeName = path.basename(input.name).replace(/[^a-zA-Z0-9._-]/g, "_");
       fs.writeFileSync(path.join(folder, safeName), buf);
       inboxCache.at = 0;
-      if (db.settings.printAutoBoleto) runAutoBoleto();
+      queueArrivingPdf(safeName);
       return send(res, 200, { ok: true, name: safeName, bytes: buf.length });
     }
 
@@ -7142,6 +7945,29 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
       }
 
       for (const number of ambiguousStations) delete stationIds[number];
+
+      // Estacao usada a partir do ZIP do painel (nao vinda do pendrive): aceita o numero no nome dela.
+      // Sem isso o pacote ia com stationIds vazio e o instalador criava "maquina-11" enquanto o painel
+      // mostra "Máquina 11" (id tempname): dois cadastros, o print ia pela estacao que nao estava em uso
+      // e o proprio servidor recusava a estacao (27/11: "Agente nao autorizado", a estacao ficou sem impressao).
+      const stationNumbers = {};
+
+      for (const machine of Object.values(db.machines)) {
+
+        const byName = /^m[aá]quina\s*0*([1-9][0-9]{0,2})$/i.exec(String(machine.name || "").trim());
+
+        const byId = /^(?:maquina|pc)[\s_-]*0*([1-9][0-9]{0,2})$/i.exec(String(machine.id || ""));
+
+        const number = byName ? byName[1] : (byId ? byId[1] : "");
+
+        if (!number) continue;
+
+        // Numero repetido em dois cadastros: nao adivinha, deixa o instalador pedir o ID.
+        stationNumbers[number] = stationNumbers[number] === undefined ? machine.id : null;
+
+      }
+
+      for (const [number, id] of Object.entries(stationNumbers)) if (!stationIds[number] && id) stationIds[number] = id;
 
       const shares = db.printerShares || [];
 
@@ -9222,6 +10048,19 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
 
       if (url.pathname.startsWith("/api/")) return await api(req, res, url);
 
+      // Download da extensao do WhatsApp para instalar no outro balcao (arquivo fixo, sem dados do painel).
+      if (url.pathname === "/extensao-whatsapp-pdf.zip" && req.method === "GET") {
+
+        const zip = process.env.LHM_EXTENSION_ZIP || "D:\\Nexcafe\\extensao-whatsapp-pdf.zip";
+
+        if (!fs.existsSync(zip)) throw err(404, "Extensao nao encontrada");
+
+        res.writeHead(200, { "content-type": "application/zip", "content-disposition": "attachment; filename=extensao-whatsapp-pdf.zip" });
+
+        return fs.createReadStream(zip).pipe(res);
+
+      }
+
       if (url.pathname === "/marketing" || url.pathname.startsWith("/marketing/")) return serveMarketing(req, res, url);
 
       if (url.pathname.startsWith("/crlv/")) {
@@ -9322,6 +10161,15 @@ function createApp({ dataDir = DEFAULT_DATA_DIR, port = 4780, printRunner = defa
   const sweeper = setInterval(() => {
 
     try { expire(); } catch (cause) { console.error(cause); }
+
+    // Impressao que ficou em "printing" por mais de 10 min (servidor travado sem reiniciar, script que nao
+    // respondeu): esquece para nao contar para sempre como trabalho em andamento no caixa. O dinheiro nunca
+    // ficou preso (so "confirmed" gera pendencia), mas o contador "1 impressao no caixa" ficava aceso.
+    try {
+      let orfas = 0;
+      for (const job of db.printJobs || []) if (job.state === "printing" && Date.now() - Date.parse(job.at) > 10 * 60000) { Object.assign(job, { state: "interrupted", error: job.error || "Interrompida: a impressora nao respondeu" }); orfas++; }
+      if (orfas) save();
+    } catch (cause) { console.error(cause); }
 
     const nowMs = Date.now();
 

@@ -305,6 +305,16 @@ function Get-InboxInfo {
             foreach ($prop in $saved.PSObject.Properties) { $cache[$prop.Name] = $prop.Value }
         } catch { $cache = @{} }
     }
+    # Chave sem a pasta: o mesmo arquivo movido de pasta (ou a pasta de recebimento trocada)
+    # reaproveita a contagem de paginas em vez de abrir tudo de novo (33 arquivos = ~30 s).
+    $cacheByFile = @{}
+    foreach ($k in $cache.Keys) {
+        $parts = $k -split '\|'
+        if ($parts.Count -ge 3) {
+            $fileKey = "$([System.IO.Path]::GetFileName($parts[0]))|$($parts[1])|$($parts[2])"
+            if (-not $cacheByFile.ContainsKey($fileKey)) { $cacheByFile[$fileKey] = $cache[$k] }
+        }
+    }
     $list = New-Object System.Collections.Generic.List[object]
     $used = @{}
     foreach ($f in Get-ChildItem -LiteralPath $Folder -File -ErrorAction SilentlyContinue) {
@@ -313,12 +323,14 @@ function Get-InboxInfo {
         $key = "$($f.FullName)|$($f.Length)|$($f.LastWriteTimeUtc.Ticks)"
         $used[$key] = $true
         $cached = $cache[$key]
+        if (-not $cached) { $cached = $cacheByFile["$($f.Name)|$($f.Length)|$($f.LastWriteTimeUtc.Ticks)"] }
         # Falha de conversao Office fica guardada por 5 min: antes ela voltava a abrir o Word a cada leitura
         # (a impressao automatica le a pasta a cada 3 s) enquanto o .doc com senha ou corrompido estivesse na pasta.
         $retry = $cached -and $cached.kind -eq "office" -and -not $cached.valid -and
             ([DateTime]::UtcNow.Ticks - [long]$cached.failedAt) -ge $OFFICE_RETRY_TICKS
         if ($cached -and -not $retry) {
             $info = $cached
+            $cache[$key] = $info
         } else {
             try { $info = if ($OFFICE_EXTS -contains $ext) { Get-OfficeInfo -Path $f.FullName } else { Get-PdfInfo -Path $f.FullName } } catch {
                 $info = [pscustomobject]@{ pages = 0; kind = $ext.TrimStart('.'); valid = $false; problem = $_.Exception.Message }
@@ -397,13 +409,51 @@ function Get-BarcodePages {
     return ,$found
 }
 
+# P&B vai em tons de cinza (8 bits): 1/4 dos dados de uma imagem colorida. Em 26/11 um contrato de 4 pag
+# levou 75 s na HP porque cada folha ia como imagem colorida de ~60 MB.
+$GraySource = @"
+using System;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
+public static class NexGray {
+    public static Bitmap ToGray8(Bitmap src) {
+        Rectangle rect = new Rectangle(0, 0, src.Width, src.Height);
+        Bitmap dst = new Bitmap(src.Width, src.Height, PixelFormat.Format8bppIndexed);
+        dst.SetResolution(src.HorizontalResolution, src.VerticalResolution);
+        ColorPalette pal = dst.Palette;
+        for (int i = 0; i < 256; i++) pal.Entries[i] = Color.FromArgb(i, i, i);
+        dst.Palette = pal;
+        BitmapData s = src.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        BitmapData d = dst.LockBits(rect, ImageLockMode.WriteOnly, PixelFormat.Format8bppIndexed);
+        try {
+            byte[] sb = new byte[s.Stride];
+            byte[] db = new byte[d.Stride];
+            for (int y = 0; y < src.Height; y++) {
+                Marshal.Copy(IntPtr.Add(s.Scan0, y * s.Stride), sb, 0, s.Stride);
+                for (int x = 0; x < src.Width; x++) {
+                    int o = x * 4;
+                    int a = sb[o + 3];
+                    int lum = (sb[o + 2] * 299 + sb[o + 1] * 587 + sb[o] * 114) / 1000;
+                    db[x] = (byte)((lum * a + 255 * (255 - a)) / 255);
+                }
+                Marshal.Copy(db, 0, IntPtr.Add(d.Scan0, y * d.Stride), d.Stride);
+            }
+        } finally { src.UnlockBits(s); dst.UnlockBits(d); }
+        return dst;
+    }
+}
+"@
+
 function Send-PdfToPrinter {
     param([string]$Path, [string]$Printer, [bool]$Color, [string]$Quality = "High", [int[]]$Only, [int]$Margin = 25, [int]$Copies = 1, [bool]$Duplex = $false)
     $queue = Get-Printer -Name $Printer -ErrorAction Stop
-    $queueStatus = [string]$queue.PrinterStatus
+    # Estado real (Get-Printer sozinho mostra "Normal" em Epson parada: 27/11). WorkOffline = USB/cabo/rede fora.
+    $queueStatus = [string](Get-CimInstance Win32_Printer -Filter "Name='$($Printer.Replace("'", "''"))'" -ErrorAction SilentlyContinue).PrinterStatus
+    if (-not $queueStatus) { $queueStatus = [string]$queue.PrinterStatus }
     # NoToner nao bloqueia: a HP 432 informa "Sem toner" com toner baixo e continua imprimindo.
-    if ($queueStatus -match 'Offline|Error|PaperOut|NotAvailable|UserIntervention|DoorOpen') {
-        throw "Impressora $Printer indisponivel: $queueStatus"
+    if ($queueStatus -match 'Offline|Error|PaperOut|NotAvailable|UserIntervention|DoorOpen|Erro|Indisponivel') {
+        throw "Impressora $Printer indisponivel: $queueStatus. Confira o cabo USB, o papel e se a impressora esta ligada (tela/indicador aceso)."
     }
     $document = Open-PdfDocument -Path $Path
     $total = [int]$document.PageCount
@@ -417,6 +467,23 @@ function Send-PdfToPrinter {
     $settings = New-Object System.Drawing.Printing.PrinterSettings
     $settings.PrinterName = $Printer
     if (-not $settings.IsValid) { throw "Impressora indisponivel no caixa: $Printer" }
+
+    # Tamanho do papel igual ao da pagina do PDF. Sem isso, uma arte fora do A4 "vaza" para a segunda folha
+    # (cabecalho Kiwify em A4 com a arte embutida): o PrintDocument em A4 desenha a arte inteira escalada e
+    # sobra uma tira no papel seguinte. Folha comum (A4, oficio, carta) segue no tamanho da bandeja.
+    try {
+        $firstPage = $document.GetPage($indexes[0])
+        try { $pw = $firstPage.Size.Width; $ph = $firstPage.Size.Height } finally { $firstPage.Dispose() }
+        $cs = $settings.DefaultPageSettings
+        $curW = $cs.PaperSize.Width; $curH = $cs.PaperSize.Height
+        if ($cs.Landscape) { $t = $curW; $curW = $curH; $curH = $t }
+        $diff = [Math]::Abs($pw - $curW) + [Math]::Abs($ph - $curH)
+        # Diferenca grande (mais de 5% da maior dimensao) = pagina em outro formato: cria o papel sob medida.
+        if ($diff -gt [Math]::Max($curW, $curH) * 0.05) {
+            $custom = New-Object System.Drawing.Printing.PaperSize("Nexcafe$([int]$pw)x$([int]$ph)", [int][Math]::Ceiling($pw), [int][Math]::Ceiling($ph))
+            $cs.PaperSize = $custom
+        }
+    } catch { }
 
     $isLandscapeDoc = $false
     try {
@@ -449,6 +516,7 @@ function Send-PdfToPrinter {
         }
     }
 
+    if (-not $Color -and -not ("NexGray" -as [type])) { Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition $GraySource }
     $print = New-Object System.Drawing.Printing.PrintDocument
     try {
         $print.PrinterSettings = $settings
@@ -485,8 +553,10 @@ function Send-PdfToPrinter {
             # High ou Colorida: 4.167 (300 DPI) para nitidez fotografica e cores densas
             # Standard: 3.0 (216 DPI)
             # Draft: 2.0 (144 DPI)
-            $scaleFactor = if ($Quality -eq "High" -or $Color) { 4.167 } elseif ($Quality -eq "Draft") { 2.0 } else { 3.0 }
+            # Escala conta em pixels de 96 DPI: 4.167 = 400 DPI. P&B High vai a 300 DPI (3.125) em cinza, nitido no laser.
+            $scaleFactor = if ($Color) { 4.167 } elseif ($Quality -eq "High") { 3.125 } elseif ($Quality -eq "Draft") { 2.0 } else { 3.0 }
             $bitmap = Get-PdfPageImage -Document $document -Index $indexes[$script:PdfIndex] -Scale $scaleFactor
+            if (-not $Color) { $gray = [NexGray]::ToGray8($bitmap); $bitmap.Dispose(); $bitmap = $gray }
             try {
                 if ($Color -and -not $script:HasColor) { $script:HasColor = Test-BitmapHasColor -Bitmap $bitmap }
                 if ($Quality -eq "High" -or $Color) {
@@ -515,9 +585,10 @@ function Send-PdfToPrinter {
 function Send-ImageToPrinter {
     param([string]$Path, [string]$Printer, [bool]$Color, [string]$Quality = "High", [int]$Margin = 25)
     $queue = Get-Printer -Name $Printer -ErrorAction Stop
-    $queueStatus = [string]$queue.PrinterStatus
-    if ($queueStatus -match 'Offline|Error|PaperOut|NotAvailable|UserIntervention|DoorOpen') {
-        throw "Impressora $Printer indisponivel: $queueStatus"
+    $queueStatus = [string](Get-CimInstance Win32_Printer -Filter "Name='$($Printer.Replace("'", "''"))'" -ErrorAction SilentlyContinue).PrinterStatus
+    if (-not $queueStatus) { $queueStatus = [string]$queue.PrinterStatus }
+    if ($queueStatus -match 'Offline|Error|PaperOut|NotAvailable|UserIntervention|DoorOpen|Erro|Indisponivel') {
+        throw "Impressora $Printer indisponivel: $queueStatus. Confira o cabo USB e se a impressora esta ligada."
     }
     $image = [System.Drawing.Image]::FromFile($Path)
     $print = New-Object System.Drawing.Printing.PrintDocument
@@ -608,8 +679,8 @@ try {
         $document = Open-PdfDocument -Path $printable
         $total = [int]$document.PageCount
         $found = @(); $images = @()
-        # 1 pagina nao tem o que escolher; acima de 10 a conferencia fica lenta (trabalho escolar).
-        if ($total -ge 2 -and $total -le 10) {
+        # 1 pagina nao tem o que escolher; ate 30 mostra miniaturas (exame de 12 pag saiu sem conferencia em 26/11).
+        if ($total -ge 2 -and $total -le 30) {
             Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition $BarcodeSource
             $jpeg = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq "image/jpeg" }
             $qp = New-Object System.Drawing.Imaging.EncoderParameters(1)

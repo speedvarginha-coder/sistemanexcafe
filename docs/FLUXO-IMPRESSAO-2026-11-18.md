@@ -26,9 +26,12 @@ Receber o arquivo que o cliente manda pelo WhatsApp, imprimir com o mínimo de c
 [Cliente manda PDF no WhatsApp 1:1]
         │  (extensão Chrome "Nexcafe" + WPP da WaSpeed)
         ▼
-L:\Meu Drive\Rotina Diaria\Recebimento de Arquivos
+POST /api/print/inbox/ingest  (mesmo computador, porta 4780)
+        ▼
+D:\Nexcafe\Recebimento de Arquivos
    "Nome do Cliente - boleto.pdf"
-        │  (vigia leve do servidor: 1 leitura de nomes a cada 20 s)
+        │  (cópia em segundo plano para L:\Meu Drive\... = histórico)
+        │  (vigia leve do servidor: 1 leitura de nomes a cada 2 s)
         ▼
 ┌─────────────────── Servidor Nexcafé (porta 4780) ───────────────────┐
 │  server/print-pdf.ps1    contagem de páginas, cor, código de barras,  │
@@ -53,7 +56,7 @@ Tela "Finalizar venda" → forma de pagamento → venda registrada
 | Componente | Papel |
 |---|---|
 | Extensão Chrome (`extensoes/whatsapp-pdf/`) | Baixa automaticamente PDFs de conversas **individuais** com o nome do cliente na frente |
-| Pasta de recebimento | Ponto único de entrada de arquivos (Drive sincroniza, serve de histórico) |
+| Pasta de recebimento | Entrada local em `D:\Nexcafe\Recebimento de Arquivos`; o Drive recebe uma cópia de histórico em segundo plano |
 | Servidor (`server/app.js`, porta 4780) | Fila, impressão, cobrança, aviso de chegada, boleto automático |
 | Script de impressão (`server/print-pdf.ps1`) | Conta páginas, detecta cor e código de barras, imprime direto no driver |
 | Painel (aba **Impressão**) | Fila de arquivos, botões de impressão, cartão de cobrança, resumo do dia |

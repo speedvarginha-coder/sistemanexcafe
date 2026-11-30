@@ -8,7 +8,9 @@
     [string]$PairingCode,
     [string[]]$Users,
     [switch]$IncludeDocuments,
-    [string]$JobPath
+    [string]$JobPath,
+    # Chave de instalacao do painel (trocada no painel): vale sobre a que veio no install-config.json do pacote.
+    [string]$InstallKey
 )
 
 $ErrorActionPreference = "Stop"
@@ -827,13 +829,17 @@ function Invoke-InstallAgent {
     $colorPrinter = ""
     if ($installConfig) {
         $ServerUrl = $installConfig.serverUrl
-        $InstallKey = $installConfig.installKey
         if ($installConfig.printers) { $sharedPrinters = @($installConfig.printers) }
         if ($installConfig.users) { $Users = @($installConfig.users) }
         if ($installConfig.colorPrinters) { $colorPrinters = @($installConfig.colorPrinters) }
         if ($installConfig.printBlackPrinter) { $blackPrinter = [string]$installConfig.printBlackPrinter }
         if ($installConfig.printColorPrinter) { $colorPrinter = [string]$installConfig.printColorPrinter }
     }
+
+    # Instalacao em outra estacao a partir do ZIP do painel: usa a chave gravada no painel, nao a do pacote
+    # (a chave pode ter sido trocada; chave antiga deixava a estacao fora do ar com "Chave de instalacao invalida").
+    if ([string]::IsNullOrWhiteSpace($InstallKey) -and $installConfig) { $InstallKey = $installConfig.installKey }
+    if ([string]::IsNullOrWhiteSpace($InstallKey) -and $env:LHM_INSTALL_KEY) { $InstallKey = $env:LHM_INSTALL_KEY }
     if (-not $blackPrinter -and $sharedPrinters.Count -gt 0) {
         $blackPrinter = ($sharedPrinters | Where-Object { $_ -match "HP|Laser|432" } | Select-Object -First 1)
         if (-not $blackPrinter) { $blackPrinter = $sharedPrinters[0] }

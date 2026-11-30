@@ -5532,9 +5532,10 @@ tr.mutedRow td { color: var(--text-muted); }
 .printInboxTable tbody td.actionsCell,
 #printInboxList td.actionsCell {
   text-align: right;
-  width: 360px;
-  min-width: 360px;
-  max-width: 360px;
+  /* Linha mais cheia: foto (Doc 9x13 + girar) com Lancar/Cobrar. Com 360px o ultimo botao era cortado (26/11). */
+  width: 400px;
+  min-width: 400px;
+  max-width: 400px;
   white-space: nowrap;
   padding: 2px 4px;
 }
@@ -5839,6 +5840,30 @@ tr.mutedRow td { color: var(--text-muted); }
 .printInboxActions button.primary:hover,
 .printInboxActions button[data-print-charge]:hover {
   background: #047857 !important;
+}
+
+/* Lancar (impresso por fora): secundario, para o verde cheio ficar so no Cobrar. Mesma largura do Cobrar. */
+.printInboxActions .printManualBtn {
+  min-height: 23px !important;
+  height: 23px !important;
+  min-width: 48px !important;
+  padding: 0 7px !important;
+  font-size: 10px !important;
+  font-weight: 700 !important;
+  border-radius: 4px !important;
+  background: #ffffff !important;
+  border: 1px solid #059669 !important;
+  color: #047857 !important;
+  flex: none !important;
+}
+
+.printInboxActions .printManualBtn:hover {
+  background: #ecfdf5 !important;
+}
+
+.printInboxActions .printChargeBtn,
+.printInboxActions button[data-print-charge] {
+  min-width: 48px !important;
 }
 
 .faturaPreviewPages {
@@ -7412,7 +7437,7 @@ tr.mutedRow td { color: var(--text-muted); }
   right: 20px;
   bottom: 20px;
   z-index: 10000;
-  max-width: 420px;
+  max-width: 400px;
   width: calc(100vw - 40px);
   pointer-events: none;
 }
@@ -7613,3 +7638,27 @@ tr.mutedRow td { color: var(--text-muted); }
 .mkPesquisaRow:last-child {
   border-bottom: none;
 }
+
+/* Linha em impressao (26/11): texto curto que cabe na coluna de 80px; aviso ao lado dos botoes. */
+.printInboxTable .printBusyBadge { animation: printBusyPulse 1.2s ease-in-out infinite; }
+.printBusyNote { font-size: 11px; font-weight: 600; color: #b45309; white-space: nowrap; }
+@keyframes printBusyPulse { 50% { opacity: 0.55; } }
+@media (prefers-reduced-motion: reduce) { .printInboxTable .printBusyBadge { animation: none; } }
+
+/* "38 sem cobranca" do topo vira botao que abre a lista para resolver. */
+.printDayWarnBtn { background: none; border: 0; padding: 0; font: inherit; color: inherit; cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px; }
+.printDayWarnBtn:hover, .printDayWarnBtn:focus-visible { text-decoration-style: solid; outline: none; }
+
+.saleDialog.unbilledDialog { width: min(980px, calc(100vw - 32px)) !important; }
+.unbilledList { max-height: 62vh; overflow-y: auto; padding: 4px 2px; }
+.unbilledTable { width: 100%; font-size: 12.5px; }
+.unbilledTable td { padding: 6px 8px; vertical-align: middle; }
+.unbilledTable .nowrap { white-space: nowrap; }
+.unbilledTable .unbilledName { max-width: 360px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.unbilledActions { white-space: nowrap; text-align: right; }
+.unbilledActions button { min-height: 28px; padding: 0 10px; font-size: 12px; margin-left: 4px; }
+
+/* Versao nova do painel: aviso fixo ate recarregar (sozinho quando o atendente fica parado). */
+.panelUpdateBar { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); z-index: 9999; display: flex; align-items: center; gap: 12px; padding: 10px 14px; border-radius: 10px; background: #0f172a; color: #fff; font-size: 13px; box-shadow: 0 8px 24px rgba(15, 23, 42, 0.25); }
+.panelUpdateBar button { min-height: 30px; padding: 0 12px; border-radius: 6px; border: 0; background: #059669; color: #fff; font-weight: 700; cursor: pointer; }
+.panelUpdateBar button:hover { background: #047857; }

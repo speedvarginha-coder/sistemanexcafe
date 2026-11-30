@@ -1602,19 +1602,23 @@ test("fatura em PDF: sai so a folha do boleto e a cobranca confere com as folhas
     const login = await fetch(`${base}/api/login`, { method: "POST", headers: { "content-type": "application/json", origin: base }, body: JSON.stringify({ name: "admin", password: "senha-teste-123" }) });
     cookie = login.headers.get("set-cookie").split(";")[0];
     assert.equal((await request("/api/settings/print-route", { black: "HP Laser MFP 432 PCL6", color: "HP Laser MFP 432 PCL6", inboxDir })).status, 200);
-    // Fatura de 3 paginas: sai 1 folha (a do boleto) e cobranca de 1 pagina.
-    const fatura = await request("/api/print/inbox/print", { name: "Fatura_Itau_3pag.pdf", mode: "bw" });
+    // Aba antiga sem conferencia: PDF de varias paginas e recusado antes de gastar papel (26/11).
+    const semConferir = await request("/api/print/inbox/print", { name: "Fatura_Itau_3pag.pdf", mode: "bw" });
+    assert.equal(semConferir.status, 409);
+    assert.match(semConferir.payload.error, /confira as folhas/);
+    // Fatura de 3 paginas autorizada so na folha do boleto: sai 1 folha e cobranca de 1 pagina.
+    const fatura = await request("/api/print/inbox/print", { name: "Fatura_Itau_3pag.pdf", mode: "bw", printPages: [1] });
     assert.equal(fatura.status, 200);
     assert.deepEqual(fatura.payload.printPages, [1]);
     assert.equal(fatura.payload.pages, 1);
     assert.equal(fatura.payload.amountCents, 100);
-    // Trabalho escolar sem codigo de barras: imprime as 3 e cobra as 3.
-    const trabalho = await request("/api/print/inbox/print", { name: "Trabalho_escolar.pdf", mode: "bw" });
+    // Trabalho escolar autorizado inteiro: imprime as 3 e cobra as 3.
+    const trabalho = await request("/api/print/inbox/print", { name: "Trabalho_escolar.pdf", mode: "bw", fullDoc: true });
     assert.equal(trabalho.status, 200);
     assert.equal(trabalho.payload.pages, 3);
     assert.equal(trabalho.payload.amountCents, 300);
     // Script sem devolver contagem: cobra pelo que deveria sair, nunca a menos.
-    const semContagem = await request("/api/print/inbox/print", { name: "Conta_sem_contagem.pdf", mode: "bw" });
+    const semContagem = await request("/api/print/inbox/print", { name: "Conta_sem_contagem.pdf", mode: "bw", fullDoc: true });
     assert.equal(semContagem.status, 200);
     assert.equal(semContagem.payload.pages, 3);
     assert.equal(semContagem.payload.amountCents, 300);
@@ -1837,5 +1841,76 @@ test("janela do Windows: atendente informa as folhas e o caixa nao fica furado",
     // Sem arquivo na pasta: recusa.
     const sumido = await request("/api/print/inbox/manual", { name: "nao-existe.pdf", sheets: 1, mode: "bw" });
     assert.equal(sumido.status, 404);
+  } finally { await new Promise(resolve => server.close(resolve)); }
+});
+
+test("impresso fora do painel: Word baixado ganha Lancar, fica ligado a linha e cobra as folhas (26/11)", async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "lanhouse-fora-"));
+  const inboxDir = fs.mkdtempSync(path.join(os.tmpdir(), "lanhouse-fora-inbox-"));
+  const nome = "CONTRATO DE LOCACAO.docx";
+  fs.writeFileSync(path.join(inboxDir, nome), Buffer.alloc(40, 1));
+  const printRunner = {
+    list: async () => ({ ok: true, printers: ["HP Laser MFP 432 PCL6"] }),
+    inbox: async () => ({ ok: true, files: [{ name: nome, bytes: 40, kind: "office", ext: "docx", pages: 3, modifiedAt: new Date().toISOString() }] })
+  };
+  const server = createApp({ dataDir, printRunner });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  let cookie = "";
+  async function request(route, data) {
+    const headers = {};
+    if (cookie) headers.cookie = cookie;
+    if (data !== undefined) { headers["content-type"] = "application/json"; headers.origin = base; }
+    const response = await fetch(base + route, { method: data === undefined ? "GET" : "POST", headers, body: data === undefined ? undefined : JSON.stringify(data) });
+    return { status: response.status, payload: await response.json() };
+  }
+  try {
+    await request("/api/setup", { name: "admin", password: "senha-teste-123" });
+    const login = await fetch(`${base}/api/login`, { method: "POST", headers: { "content-type": "application/json", origin: base }, body: JSON.stringify({ name: "admin", password: "senha-teste-123" }) });
+    cookie = login.headers.get("set-cookie").split(";")[0];
+    assert.equal((await request("/api/settings/print-route", { black: "HP Laser MFP 432 PCL6", color: "HP Laser MFP 432 PCL6", inboxDir })).status, 200);
+    const lancado = await request("/api/print/inbox/manual", { name: nome, sheets: 3, mode: "bw", origem: "fora" });
+    assert.equal(lancado.status, 200);
+    assert.equal(lancado.payload.amountCents, 300, "3 folhas P&B");
+    assert.match(lancado.payload.name, /impresso fora do painel/);
+    const lista = await request("/api/print/inbox?refresh=1");
+    const linha = lista.payload.files.find(file => file.name === nome);
+    assert.equal(linha.jobId, lancado.payload.jobId, "a linha do Word mostra o trabalho para cobrar");
+    assert.equal(linha.jobPages, 3);
+  } finally { await new Promise(resolve => server.close(resolve)); }
+});
+
+test("sem cobranca: lista os trabalhos e da baixa como ja cobrado ou cortesia (26/11, 38 pendentes)", async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "lanhouse-baixa-"));
+  const inboxDir = fs.mkdtempSync(path.join(os.tmpdir(), "lanhouse-baixa-inbox-"));
+  for (const nome of ["boleto.pdf", "foto-teste.pdf"]) fs.writeFileSync(path.join(inboxDir, nome), Buffer.alloc(30, 1));
+  const printRunner = { list: async () => ({ ok: true, printers: ["HP Laser MFP 432 PCL6"] }) };
+  const server = createApp({ dataDir, printRunner });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  let cookie = "";
+  async function request(route, data) {
+    const headers = {};
+    if (cookie) headers.cookie = cookie;
+    if (data !== undefined) { headers["content-type"] = "application/json"; headers.origin = base; }
+    const response = await fetch(base + route, { method: data === undefined ? "GET" : "POST", headers, body: data === undefined ? undefined : JSON.stringify(data) });
+    return { status: response.status, payload: await response.json() };
+  }
+  try {
+    await request("/api/setup", { name: "admin", password: "senha-teste-123" });
+    const login = await fetch(`${base}/api/login`, { method: "POST", headers: { "content-type": "application/json", origin: base }, body: JSON.stringify({ name: "admin", password: "senha-teste-123" }) });
+    cookie = login.headers.get("set-cookie").split(";")[0];
+    assert.equal((await request("/api/settings/print-route", { black: "HP Laser MFP 432 PCL6", color: "HP Laser MFP 432 PCL6", inboxDir })).status, 200);
+    const boleto = (await request("/api/print/inbox/manual", { name: "boleto.pdf", sheets: 1, mode: "bw", origem: "fora" })).payload;
+    const teste = (await request("/api/print/inbox/manual", { name: "foto-teste.pdf", sheets: 1, mode: "bw", origem: "fora" })).payload;
+    const antes = await request("/api/print/unbilled");
+    assert.deepEqual(antes.payload.jobs.map(job => job.id).sort(), [boleto.jobId, teste.jobId].sort());
+    assert.equal((await request("/api/print/settle", { jobId: boleto.jobId, reason: "qualquer" })).status, 400);
+    assert.equal((await request("/api/print/settle", { jobId: boleto.jobId, reason: "cobrado" })).status, 200);
+    assert.equal((await request("/api/print/settle", { jobId: teste.jobId, reason: "cortesia" })).status, 200);
+    const depois = await request("/api/print/unbilled");
+    assert.equal(depois.payload.jobs.length, 0, "baixados saem da lista e do contador");
+    const estado = await request("/api/state");
+    assert.ok(estado.payload.panelVersion, "painel recebe a versao para se atualizar");
   } finally { await new Promise(resolve => server.close(resolve)); }
 });

@@ -229,6 +229,30 @@ def main():
 
     command = sys.argv[1].lower()
 
+    if command == "auto-document":
+        try:
+            import pymupdf
+            with pymupdf.open(sys.argv[2]) as doc:
+                eligible = False
+                width_mm = height_mm = 0
+                usable = doc.is_pdf and not doc.is_repaired and not doc.needs_pass and doc.page_count >= 1
+                if usable:
+                    # Medida da 1a folha tambem para PDF de varias paginas (conta de agua: so a folha do boleto sai sozinha).
+                    width_mm = round(doc[0].rect.width * 25.4 / 72, 1)
+                    height_mm = round(doc[0].rect.height * 25.4 / 72, 1)
+                if usable and doc.page_count == 1:
+                    page = doc[0]
+                    words = page.get_text("words")
+                    area = page.cropbox.get_area()
+                    image_area = sum(pymupdf.Rect(img["bbox"]).get_area()
+                                     for img in page.get_image_info())
+                    eligible = (len(words) >= 12 and area > 0 and
+                                image_area < area * 0.30)
+                respond({"ok": True, "eligible": eligible, "pages": doc.page_count if usable else 0,
+                         "widthMm": width_mm, "heightMm": height_mm})
+        except Exception:
+            respond({"ok": False, "eligible": False})
+
     if command == "grid":
         if len(sys.argv) < 4:
             respond({"ok": False, "error": "Uso: pdf-tools.py grid <saida_pdf> <img1> [img2] [img3] [img4]"})
