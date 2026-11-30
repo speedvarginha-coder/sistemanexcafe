@@ -8,10 +8,12 @@
   var setItem = Storage.prototype.setItem, removeItem = Storage.prototype.removeItem, clear = Storage.prototype.clear;
   var saved = window.__NEXCAFE_MARKETING__ || {};
 
-  // O servidor e a fonte da verdade: substitui o que estiver no navegador.
+  // O servidor e a fonte da verdade, mas nunca apaga dado que so existe no navegador:
+  // chave local que o servidor ainda nao tem e enviada para ele logo abaixo.
+  var locaisSemServidor = [];
   for (var i = store.length - 1; i >= 0; i--) {
     var key = store.key(i);
-    if (key && key.indexOf(PREFIX) === 0 && !(key in saved)) removeItem.call(store, key);
+    if (key && key.indexOf(PREFIX) === 0 && !(key in saved)) locaisSemServidor.push(key);
   }
   Object.keys(saved).forEach(function (key) { try { setItem.call(store, key, saved[key]); } catch (e) { } });
 
@@ -31,6 +33,14 @@
       });
   }
   function schedule(ms) { if (!timer) timer = setTimeout(flush, ms || 700); }
+
+  // Dados que estavam so no navegador sobem para o servidor em vez de serem descartados.
+  if (locaisSemServidor.length) {
+    locaisSemServidor.forEach(function (key) {
+      try { pending.set[key] = String(store.getItem(key)); } catch (e) { }
+    });
+    schedule(1200);
+  }
 
   Storage.prototype.setItem = function (key, value) {
     setItem.call(this, key, value);
